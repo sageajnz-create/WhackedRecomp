@@ -11,6 +11,8 @@
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-f5a623" alt="MIT License" /></a>
 </p>
 
+<p align="center">[![Listed on PlayPorted](https://playported.com/badge.svg)](https://playported.com/ports/3600-whacked/)</p>
+
 <p align="center">
   <a href="https://recomplauncher.com/game/whackedrecomp"><picture><source media="(prefers-color-scheme: dark)" srcset="https://recomplauncher.com/assets/press/launcher/badge-light.svg"><img alt="Get it on RecompLauncher" src="https://recomplauncher.com/assets/press/launcher/badge-dark.svg" height="48"></picture></a>
 </p>
