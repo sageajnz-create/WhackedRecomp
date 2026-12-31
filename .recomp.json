@@ -1,0 +1,22 @@
+{
+  "$schema": "https://recomp.fyi/schema/v1.json",
+  "game": "Whacked!",
+  "wikidata": "Q7990445",
+  "system": "Xbox",
+  "type": "recomp",
+  "status": "released",
+  "targets": ["Windows", "Linux"],
+  "approach": "Static x86 recompilation of the Original Xbox XBE with custom HLE runtime (D3D11/DXVK/OpenGL 3.3, SDL2 audio/input, Bink FMV, Virtual System Link).",
+  "original": {
+    "region": "USA, Europe",
+    "serial": "4D530027"
+  },
+  "launchers": [
+    { "path": "recomplauncher.json" }
+  ],
+  "maintainers": ["sageajnz-create"],
+  "links": [
+    "https://github.com/sageajnz-create/WhackedRecomp"
+  ],
+  "notes": "Requires a legally owned Original Xbox copy of Whacked! (.iso / .xiso.iso or extracted default.xbe folder)."
+}

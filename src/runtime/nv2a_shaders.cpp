@@ -94,7 +94,7 @@ DXGI_FORMAT vsdt_to_dxgi(uint8_t type) {
 std::string cache_file_path(const char* prefix, uint64_t key) {
     if (g_cache_dir.empty()) return {};
     char buf[64];
-    std::snprintf(buf, sizeof(buf), "%s_v2_%016llX.dxbc", prefix, static_cast<unsigned long long>(key));
+    std::snprintf(buf, sizeof(buf), "%s_v3_%016llX.dxbc", prefix, static_cast<unsigned long long>(key));
     return (fs::path(g_cache_dir) / buf).string();
 }
 
@@ -723,6 +723,7 @@ std::string generate_xpu_ps(const uint32_t psdef[60], bool glsl) {
     uint32_t tex_modes         = psdef[54];
     uint32_t c0_map            = psdef[57];
     uint32_t c1_map            = psdef[58];
+    uint32_t fc_cmap           = psdef[59];
 
     uint32_t stages = std::clamp<uint32_t>(combo_cnt & 0xFu, 1u, 8u);
     const char* f4 = glsl ? "vec4" : "float4";
@@ -775,9 +776,10 @@ std::string generate_xpu_ps(const uint32_t psdef[60], bool glsl) {
     ss << "    " << f4 << " r0 = " << f4 << "(t0.rgb, t0.a);\n"
        << "    " << f4 << " r1 = " << f4 << "(0.0,0.0,0.0,0.0);\n"
        << "    " << f4 << " v0 = " << p0 << ", v1 = " << p1 << ";\n"
-       << "    " << f4 << " sum = " << f4 << "(0.0,0.0,0.0,0.0);\n";
+       << "    " << f4 << " v1r0_sum = " << f4 << "(0.0,0.0,0.0,0.0);\n"
+       << "    " << f4 << " ef_prod = " << f4 << "(0.0,0.0,0.0,0.0);\n";
 
-    auto reg_expr = [&](uint8_t byte_val, uint32_t stg, bool is_alpha_port) -> std::string {
+    auto reg_expr = [&](uint8_t byte_val, uint32_t stg, bool is_alpha_port, bool is_final = false) -> std::string {
         uint32_t mapping = (byte_val >> 5) & 7u;
         uint32_t alpha_sw = (byte_val >> 4) & 1u;
         uint32_t reg = byte_val & 0xFu;
@@ -785,18 +787,18 @@ std::string generate_xpu_ps(const uint32_t psdef[60], bool glsl) {
         switch (reg) {
             case 0u:  r = std::string(f4) + "(0.0,0.0,0.0,0.0)"; break;
             case 1u: {
-                uint32_t ci = (c0_map >> (stg * 4u)) & 0xFu;
-                if (ci == 0xFu) ci = stg * 2u;
+                uint32_t ci = is_final ? (fc_cmap & 0xFu) : ((c0_map >> (stg * 4u)) & 0xFu);
+                if (ci == 0xFu) ci = is_final ? 0u : (stg * 2u);
                 r = "pc[" + std::to_string(std::min<uint32_t>(ci, 15u)) + "]";
                 break;
             }
             case 2u: {
-                uint32_t ci = (c1_map >> (stg * 4u)) & 0xFu;
-                if (ci == 0xFu) ci = stg * 2u + 1u;
+                uint32_t ci = is_final ? ((fc_cmap >> 4u) & 0xFu) : ((c1_map >> (stg * 4u)) & 0xFu);
+                if (ci == 0xFu) ci = is_final ? 1u : (stg * 2u + 1u);
                 r = "pc[" + std::to_string(std::min<uint32_t>(ci, 15u)) + "]";
                 break;
             }
-            case 3u:  r = std::string(f4) + "(" + pf + "," + pf + "," + pf + ",1.0)"; break;
+            case 3u:  r = std::string(f4) + "(fogColor.rgb, clamp(" + pf + ", 0.0, 1.0))"; break;
             case 4u:  r = "v0"; break;
             case 5u:  r = "v1"; break;
             case 8u:  r = "t0"; break;
@@ -805,8 +807,8 @@ std::string generate_xpu_ps(const uint32_t psdef[60], bool glsl) {
             case 11u: r = "t3"; break;
             case 12u: r = "r0"; break;
             case 13u: r = "r1"; break;
-            case 14u: r = sat("v0 + r1"); break;
-            case 15u: r = "sum"; break;
+            case 14u: r = "v1r0_sum"; break;
+            case 15u: r = "ef_prod"; break;
             default:  r = std::string(f4) + "(0.0,0.0,0.0,0.0)"; break;
         }
         std::string val = is_alpha_port ? ("(" + r + (alpha_sw ? ".a" : ".b") + ")")
@@ -848,12 +850,19 @@ std::string generate_xpu_ps(const uint32_t psdef[60], bool glsl) {
             auto mkdot = [&](const std::string& x, const std::string& y) {
                 return glsl ? (std::string(f3) + "(dot(" + x + "," + y + "))") : ("dot(" + x + "," + y + ").xxx");
             };
+            auto emit_nv2a_shift = [&](const char* var, uint32_t sh) {
+                if (sh == 1u)      ss << "      " << var << " = " << var << " - 0.5;\n";
+                else if (sh == 2u) ss << "      " << var << " = " << var << " * 2.0;\n";
+                else if (sh == 3u) ss << "      " << var << " = (" << var << " - 0.5) * 2.0;\n";
+                else if (sh == 4u) ss << "      " << var << " = " << var << " * 4.0;\n";
+                else if (sh == 6u) ss << "      " << var << " = " << var << " * 0.5;\n";
+            };
             ss << "    { " << f3 << " _ab = " << (ab_dot ? mkdot(rA, rB) : ("(" + rA + "*" + rB + ")")) << ";\n"
-               << "      " << f3 << " _cd = " << (cd_dot ? mkdot(rC, rD) : ("(" + rC + "*" + rD + ")")) << ";\n";
-            if (op_sh == 1) ss << "      _ab *= 2.0; _cd *= 2.0;\n";
-            else if (op_sh == 2) ss << "      _ab *= 4.0; _cd *= 4.0;\n";
-            else if (op_sh == 3) ss << "      _ab *= 0.5; _cd *= 0.5;\n";
-            ss << "      " << f3 << " _ms = " << (mux ? "(r0.a >= 0.5 ? _cd : _ab)" : "(_ab + _cd)") << ";\n";
+               << "      " << f3 << " _cd = " << (cd_dot ? mkdot(rC, rD) : ("(" + rC + "*" + rD + ")")) << ";\n"
+               << "      " << f3 << " _ms = " << (mux ? "(r0.a >= 0.5 ? _cd : _ab)" : "(_ab + _cd)") << ";\n";
+            emit_nv2a_shift("_ab", op_sh);
+            emit_nv2a_shift("_cd", op_sh);
+            emit_nv2a_shift("_ms", op_sh);
             if (const char* d = dst_name(ab_dst))  ss << "      " << d << ".rgb = clamp(_ab, -1.0, 1.0);\n";
             if (const char* d = dst_name(cd_dst))  ss << "      " << d << ".rgb = clamp(_cd, -1.0, 1.0);\n";
             if (const char* d = dst_name(sum_dst)) ss << "      " << d << ".rgb = clamp(_ms, -1.0, 1.0);\n";
@@ -871,12 +880,19 @@ std::string generate_xpu_ps(const uint32_t psdef[60], bool glsl) {
         std::string aD = reg_expr(static_cast<uint8_t>(ai & 0xFF), s, true);
 
         if (aab_dst || acd_dst || asum_dst) {
+            auto emit_nv2a_ashift = [&](const char* var, uint32_t sh) {
+                if (sh == 1u)      ss << "      " << var << " = " << var << " - 0.5;\n";
+                else if (sh == 2u) ss << "      " << var << " = " << var << " * 2.0;\n";
+                else if (sh == 3u) ss << "      " << var << " = (" << var << " - 0.5) * 2.0;\n";
+                else if (sh == 4u) ss << "      " << var << " = " << var << " * 4.0;\n";
+                else if (sh == 6u) ss << "      " << var << " = " << var << " * 0.5;\n";
+            };
             ss << "    { float _aab = (" << aA << "*" << aB << ");\n"
-               << "      float _acd = (" << aC << "*" << aD << ");\n";
-            if (aop_sh == 1) ss << "      _aab *= 2.0; _acd *= 2.0;\n";
-            else if (aop_sh == 2) ss << "      _aab *= 4.0; _acd *= 4.0;\n";
-            else if (aop_sh == 3) ss << "      _aab *= 0.5; _acd *= 0.5;\n";
-            ss << "      float _ams = " << (amux ? "(r0.a >= 0.5 ? _acd : _aab)" : "(_aab + _acd)") << ";\n";
+               << "      float _acd = (" << aC << "*" << aD << ");\n"
+               << "      float _ams = " << (amux ? "(r0.a >= 0.5 ? _acd : _aab)" : "(_aab + _acd)") << ";\n";
+            emit_nv2a_ashift("_aab", aop_sh);
+            emit_nv2a_ashift("_acd", aop_sh);
+            emit_nv2a_ashift("_ams", aop_sh);
             if (const char* d = dst_name(aab_dst))  ss << "      " << d << ".a = clamp(_aab, -1.0, 1.0);\n";
             if (const char* d = dst_name(acd_dst))  ss << "      " << d << ".a = clamp(_acd, -1.0, 1.0);\n";
             if (const char* d = dst_name(asum_dst)) ss << "      " << d << ".a = clamp(_ams, -1.0, 1.0);\n";
@@ -885,19 +901,28 @@ std::string generate_xpu_ps(const uint32_t psdef[60], bool glsl) {
     }
 
     if (final_abcd || final_efg) {
-        std::string fA = reg_expr(static_cast<uint8_t>((final_abcd >> 24) & 0xFF), 0, false);
-        std::string fB = reg_expr(static_cast<uint8_t>((final_abcd >> 16) & 0xFF), 0, false);
-        std::string fC = reg_expr(static_cast<uint8_t>((final_abcd >> 8)  & 0xFF), 0, false);
-        std::string fD = reg_expr(static_cast<uint8_t>(final_abcd & 0xFF), 0, false);
-        std::string fG = reg_expr(static_cast<uint8_t>((final_efg >> 8)   & 0xFF), 0, true);
+        std::string v1_src = (final_efg & 0x40u) ? ("(1.0 - " + sat("v1") + ")") : "v1";
+        std::string r0_src = (final_efg & 0x20u) ? ("(1.0 - " + sat("r0") + ")") : "r0";
+        std::string sum_expr = "(" + v1_src + " + " + r0_src + ")";
+        ss << "    v1r0_sum = " << ((final_efg & 0x80u) ? sat(sum_expr) : sum_expr) << ";\n";
+        std::string fE = reg_expr(static_cast<uint8_t>((final_efg >> 24) & 0xFF), 0, false, true);
+        std::string fF = reg_expr(static_cast<uint8_t>((final_efg >> 16) & 0xFF), 0, false, true);
+        ss << "    ef_prod = " << f4 << "((" << fE << ") * (" << fF << "), 0.0);\n";
+        std::string fA = reg_expr(static_cast<uint8_t>((final_abcd >> 24) & 0xFF), 0, false, true);
+        std::string fB = reg_expr(static_cast<uint8_t>((final_abcd >> 16) & 0xFF), 0, false, true);
+        std::string fC = reg_expr(static_cast<uint8_t>((final_abcd >> 8)  & 0xFF), 0, false, true);
+        std::string fD = reg_expr(static_cast<uint8_t>(final_abcd & 0xFF), 0, false, true);
+        std::string fG = reg_expr(static_cast<uint8_t>((final_efg >> 8)   & 0xFF), 0, true, true);
         ss << "    " << f4 << " _outCol = " << f4 << "(" << sat(fA + " * " + fB + " + (1.0 - " + fA + ") * " + fC + " + " + fD)
            << ", " << sat(fG) << ");\n";
     } else {
         ss << "    " << f4 << " _outCol = " << sat("r0") << ";\n";
     }
     emit_alpha_test_block(ss, "_outCol", true, 8);
-    const char* mixfn = glsl ? "mix" : "lerp";
-    ss << "    if (alphaTest.w > 0.5) _outCol.rgb = " << mixfn << "(fogColor.rgb, _outCol.rgb, clamp(" << pf << ", 0.0, 1.0));\n";
+    if (!(final_abcd || final_efg)) {
+        const char* mixfn = glsl ? "mix" : "lerp";
+        ss << "    if (alphaTest.w > 0.5) _outCol.rgb = " << mixfn << "(fogColor.rgb, _outCol.rgb, clamp(" << pf << ", 0.0, 1.0));\n";
+    }
     ss << (glsl ? "    FragColor = _outCol;\n}\n" : "    return _outCol;\n}\n");
     return ss.str();
 }

@@ -61,6 +61,14 @@ jobs:
           Copy-Item -Recurse assets "$stage/assets"
           New-Item -ItemType Directory -Force -Path "$stage/third_party/rl_achievements" | Out-Null
           Copy-Item third_party/rl_achievements/LICENSE "$stage/third_party/rl_achievements/"
+          # Bundle LGPL static ffmpeg.exe for out-of-the-box Bink FMV & menu animation playback
+          $ffZip = "ffmpeg-win64-lgpl.zip"
+          Invoke-WebRequest "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-n8.1-latest-win64-lgpl-8.1.zip" -OutFile $ffZip
+          Expand-Archive -Path $ffZip -DestinationPath "ffmpeg_extract" -Force
+          $ffRoot = Get-ChildItem "ffmpeg_extract" -Directory | Select-Object -First 1
+          New-Item -ItemType Directory -Force -Path "$stage/bin" | Out-Null
+          Copy-Item "$($ffRoot.FullName)/bin/ffmpeg.exe" "$stage/bin/ffmpeg.exe"
+          Copy-Item "$($ffRoot.FullName)/LICENSE.txt" "$stage/bin/ffmpeg-LICENSE.txt"
           Compress-Archive -Path "$stage/*" -DestinationPath "WhackedRecomp-$tag-Windows-x64.zip" -Force
       - uses: actions/upload-artifact@v4
         with:
@@ -91,6 +99,14 @@ jobs:
           cp recomplauncher.json README.md LICENSE AppDir/
           cp -r assets/* AppDir/assets/
           cp third_party/rl_achievements/LICENSE AppDir/third_party/rl_achievements/
+          # Bundle LGPL static ffmpeg for out-of-the-box Bink FMV & menu animation playback
+          curl -sSL -o ffmpeg-linux64-lgpl.tar.xz "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-n8.1-latest-linux64-lgpl-8.1.tar.xz"
+          mkdir -p ffmpeg_extract
+          tar -xf ffmpeg-linux64-lgpl.tar.xz -C ffmpeg_extract
+          FF_ROOT="$(find ffmpeg_extract -mindepth 1 -maxdepth 1 -type d | head -n 1)"
+          cp "$FF_ROOT/bin/ffmpeg" AppDir/usr/bin/ffmpeg
+          chmod +x AppDir/usr/bin/ffmpeg
+          cp "$FF_ROOT/LICENSE.txt" AppDir/ffmpeg-LICENSE.txt
 
           cat > AppDir/WhackedRecomp.desktop << 'EOF'
           [Desktop Entry]

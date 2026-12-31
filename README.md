@@ -33,7 +33,7 @@
 
 Windowed resolution presets fit the usable area of the current monitor, including room for the title bar and borders. Select **Vulkan** under **Graphics API (Next Launch)** and relaunch, or pass `--renderer vulkan`. Windows builds include DXVK beside the executable. Linux uses Mesa Zink and the installed Vulkan driver.
 
-Bink cutscenes and video previews use FFmpeg. Install `ffmpeg` on your `PATH`, or place it beside the WhackedRecomp executable. The game skips video playback if FFmpeg is unavailable.
+Release packages bundle LGPL FFmpeg (`bin/ffmpeg.exe` on Windows, `usr/bin/ffmpeg` in the Linux AppImage/tarball) so Bink cutscenes, main-menu wheel animations, and Studio B arena door previews work out of the box. For local source builds, install `ffmpeg` on your `PATH` or place it beside the WhackedRecomp executable.
 
 ### Supported Game Dumps
 - Original Xbox **XISO** (`.iso`, `.xiso.iso`)

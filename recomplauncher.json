@@ -18,6 +18,7 @@
     }
   ],
   "start": {
+    "opens": "game",
     "program": [
       "WhackedRecomp.exe",
       "WhackedRecomp-Linux-x64.AppImage",

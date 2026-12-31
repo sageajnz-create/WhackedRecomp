@@ -45,6 +45,7 @@ struct BinkStreamState {
     uint32_t height = 480;
     uint32_t total_frames = 1;
     uint32_t cur_frame = 1; // 1-based
+    uint32_t last_frame_num = 0; // 1-based last decompressed frame (BINK::LastFrameNum)
     double   fps = 29.97;
     bool     has_alpha = false;
     bool     has_audio = false;
@@ -277,7 +278,7 @@ void start_ffmpeg_decoders(BinkStreamState* s, double start_sec = 0.0) {
         size_t frame_bytes = static_cast<size_t>(s->width) * s->height * 4u;
         if (s->cur_bgra.size() != frame_bytes) s->cur_bgra.assign(frame_bytes, 0);
         s->next_bgra.assign(frame_bytes, 0);
-        s->vid_thread = std::thread([s, frame_bytes]() {
+        s->vid_thread = std::thread([s, frame_bytes, start_sec]() {
             std::vector<uint8_t> tmp(frame_bytes);
             while (!s->stop_flag.load()) {
                 size_t got = 0;
@@ -289,23 +290,25 @@ void start_ffmpeg_decoders(BinkStreamState* s, double start_sec = 0.0) {
                     got += n;
                 }
                 if (got == frame_bytes) {
-                    if (s->cache_enabled && !s->cache_complete) {
+                    if (s->cache_enabled) {
                         std::lock_guard<std::mutex> lk(s->frame_mtx);
                         s->cached_frames.push_back(tmp);
+                        s->frame_cv.notify_all();
+                    } else {
+                        std::unique_lock<std::mutex> lk(s->frame_mtx);
+                        s->frame_cv.wait(lk, [s]() { return !s->next_ready || s->stop_flag.load(); });
+                        if (s->stop_flag.load()) break;
+                        s->next_bgra.swap(tmp);
+                        s->next_ready = true;
+                        s->frame_cv.notify_all();
                     }
-                    std::unique_lock<std::mutex> lk(s->frame_mtx);
-                    s->frame_cv.wait(lk, [s]() { return !s->next_ready || s->stop_flag.load(); });
-                    if (s->stop_flag.load()) break;
-                    s->next_bgra.swap(tmp);
-                    s->next_ready = true;
-                    s->frame_cv.notify_all();
                 }
             }
         vdone:
             {
                 std::lock_guard<std::mutex> lk(s->frame_mtx);
                 s->eof_reached = true;
-                if (s->cache_enabled && !s->cached_frames.empty()) {
+                if (s->cache_enabled && !s->stop_flag.load() && start_sec <= 0.01 && !s->cached_frames.empty()) {
                     s->cache_complete = true;
                     if (!s->tmp_bik_path.empty()) {
                         std::error_code ec;
@@ -401,7 +404,7 @@ void sync_guest_bink(BinkStreamState* s) {
     wr32(s->guest_va + 0x04u, s->height);
     wr32(s->guest_va + 0x08u, s->total_frames);
     wr32(s->guest_va + 0x0Cu, s->cur_frame);
-    wr32(s->guest_va + 0x10u, s->total_frames > 0 ? s->total_frames - 1u : 0);
+    wr32(s->guest_va + 0x10u, s->last_frame_num);
     wr32(s->guest_va + 0xC4u, s->has_alpha ? 1u : 0u);
     wr32(s->guest_va + 0x284u, s->paused ? 1u : 0u);
 }
@@ -600,12 +603,19 @@ void hle_BinkDoFrame(CpuContext& ctx) {
     if (!s) { hle_ret_u32(ctx, 0, 4); return; }
     {
         std::unique_lock<std::mutex> lk(s->frame_mtx);
-        if (s->cache_complete && !s->cached_frames.empty()) {
-            size_t idx = (s->cur_frame >= 1 && s->cur_frame <= s->cached_frames.size()) ? (s->cur_frame - 1) : 0;
-            s->cur_bgra = s->cached_frames[idx];
+        if (s->cache_enabled) {
+            size_t need = s->cur_frame >= 1 ? static_cast<size_t>(s->cur_frame) : 1u;
+            if (s->cached_frames.size() < need && !s->eof_reached) {
+                s->frame_cv.wait_for(lk, std::chrono::milliseconds(500),
+                                     [s, need]() { return s->cached_frames.size() >= need || s->eof_reached || s->stop_flag.load(); });
+            }
+            if (!s->cached_frames.empty()) {
+                size_t idx = std::min<size_t>(need - 1u, s->cached_frames.size() - 1u);
+                s->cur_bgra = s->cached_frames[idx];
+            }
         } else {
             if (!s->next_ready && !s->eof_reached) {
-                s->frame_cv.wait_for(lk, std::chrono::milliseconds(50),
+                s->frame_cv.wait_for(lk, std::chrono::milliseconds(200),
                                      [s]() { return s->next_ready || s->eof_reached || s->stop_flag.load(); });
             }
             if (s->next_ready) {
@@ -615,6 +625,8 @@ void hle_BinkDoFrame(CpuContext& ctx) {
             }
         }
     }
+    s->last_frame_num = s->cur_frame;
+    sync_guest_bink(s);
     if (!s->clock_started && !s->paused) {
         s->clock_origin = std::chrono::steady_clock::now();
         s->clock_started = true;
@@ -704,7 +716,7 @@ void hle_BinkNextFrame(CpuContext& ctx) {
             s->audio_started = false;
             s->last_aud_sec = 0.0;
             s->audio_handoff_done = false;
-            if (!s->cache_complete) {
+            if (!s->cache_enabled) {
                 stop_ffmpeg_decoders(s, false);
                 start_ffmpeg_decoders(s, 0.0);
             } else {
@@ -723,9 +735,19 @@ void hle_BinkGoto(CpuContext& ctx) {
     BinkStreamState* s = find_bink(hle_arg(ctx, 0));
     uint32_t frame = hle_arg(ctx, 1);
     if (s) {
-        stop_ffmpeg_decoders(s, false);
         s->cur_frame = std::clamp(frame, 1u, s->total_frames);
-        start_ffmpeg_decoders(s, (s->cur_frame - 1u) / s->fps);
+        if (s->cache_enabled) {
+            s->clock_started = false;
+            s->audio_started = false;
+            s->last_aud_sec = 0.0;
+            s->audio_handoff_done = false;
+            s->seek_base_sec = static_cast<double>(s->cur_frame - 1u) / s->fps;
+            s->wait_spins = 0;
+            if (s->audio_stream_id) audio_bink_flush(s->audio_stream_id);
+        } else {
+            stop_ffmpeg_decoders(s, false);
+            start_ffmpeg_decoders(s, (s->cur_frame - 1u) / s->fps);
+        }
         sync_guest_bink(s);
     }
     hle_ret(ctx, 12);
