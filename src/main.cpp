@@ -51,7 +51,7 @@ extern void hle_input_poll_ui_snapshot();
 
 namespace {
 
-constexpr const char* kAppVersion = "1.0.6";
+constexpr const char* kAppVersion = "1.0.7";
 
 SDL_Window* g_sdl_win = nullptr;
 std::atomic<bool> g_quit_requested{false};
