@@ -40,6 +40,7 @@
 #include <filesystem>
 #include <memory>
 #include <mutex>
+#include <shared_mutex>
 #include <thread>
 #include <unordered_map>
 #include <vector>
@@ -396,7 +397,9 @@ struct KernelObj {
 std::mutex g_krnl_mtx;
 std::unordered_map<uint32_t, KernelObj*> g_handles;
 std::unordered_map<uint32_t, HostSync> g_kobj_events;
+std::shared_mutex g_cs_mtx;
 std::unordered_map<uint32_t, std::recursive_mutex*> g_crit_secs;
+std::atomic<uint64_t> g_cs_cache_gen{1};
 std::unordered_map<std::string, std::string> g_symlinks;
 uint32_t g_next_handle = 0x00010004u;
 std::atomic<uint32_t> g_next_tid{2};
@@ -426,12 +429,32 @@ HostSync get_handle_sync(uint32_t h) {
 }
 
 std::recursive_mutex* get_or_create_cs(uint32_t cs_va) {
-    std::lock_guard<std::mutex> lk(g_krnl_mtx);
-    auto it = g_crit_secs.find(cs_va);
-    if (it != g_crit_secs.end()) return it->second;
-    auto* cs = new std::recursive_mutex();
-    g_crit_secs[cs_va] = cs;
-    return cs;
+    struct CsCacheSlot {
+        uint32_t va = 0;
+        std::recursive_mutex* mtx = nullptr;
+        uint64_t gen = 0;
+    };
+    thread_local CsCacheSlot tl_cs[4]{};
+    const uint64_t gen = g_cs_cache_gen.load(std::memory_order_acquire);
+    CsCacheSlot& slot = tl_cs[(cs_va >> 4) & 3u];
+    if (slot.va == cs_va && slot.gen == gen && slot.mtx) {
+        return slot.mtx;
+    }
+
+    std::recursive_mutex* res = nullptr;
+    {
+        std::shared_lock<std::shared_mutex> slk(g_cs_mtx);
+        auto it = g_crit_secs.find(cs_va);
+        if (it != g_crit_secs.end()) res = it->second;
+    }
+    if (!res) {
+        std::unique_lock<std::shared_mutex> ulk(g_cs_mtx);
+        auto& ref = g_crit_secs[cs_va];
+        if (!ref) ref = new std::recursive_mutex();
+        res = ref;
+    }
+    slot = CsCacheSlot{cs_va, res, gen};
+    return res;
 }
 
 HostSync get_or_create_kobj_event(uint32_t kobj_va, bool manual_reset = true, bool initial_state = false) {
@@ -552,7 +575,7 @@ static thread_local GuestThreadState* tl_thread_state = nullptr;
 static thread_local ThreadControl* tl_self_ctrl = nullptr;
 static thread_local uint32_t tl_tid = 0;
 static HleTraceEntry g_trace_ring[64]{};
-static uint32_t g_trace_write_idx = 0;
+static std::atomic<uint32_t> g_trace_write_idx{0};
 static std::atomic<uint64_t> g_kernel_tick_activity{0};
 static void (*g_log_sink)(const char*) = nullptr;
 static void (*g_thread_exit_hook)() = nullptr;
@@ -578,8 +601,8 @@ static void wait_if_self_suspended() {
 }
 
 static void record_hle_op(const CpuContext& ctx, const char* op, uint32_t a0 = 0, uint32_t a1 = 0) {
-    std::lock_guard<std::mutex> lk(g_diag_mtx);
-    auto& e = g_trace_ring[g_trace_write_idx++ & 63u];
+    uint32_t idx = g_trace_write_idx.fetch_add(1u, std::memory_order_relaxed);
+    auto& e = g_trace_ring[idx & 63u];
     e.tid = tl_tid;
     e.last_pc = ctx.last_pc;
     e.arg0 = a0;
@@ -625,8 +648,9 @@ void hle_kernel_dump_stall_state() {
         emit_log_sink(line);
     }
     std::printf("--- Last HLE Trace Ring (oldest -> newest) ---\n");
-    uint32_t start = (g_trace_write_idx >= 32u) ? (g_trace_write_idx - 32u) : 0u;
-    for (uint32_t i = start; i < g_trace_write_idx; ++i) {
+    uint32_t widx = g_trace_write_idx.load(std::memory_order_relaxed);
+    uint32_t start = (widx >= 32u) ? (widx - 32u) : 0u;
+    for (uint32_t i = start; i < widx; ++i) {
         const auto& e = g_trace_ring[i & 63u];
         std::snprintf(line, sizeof(line), "  [%u] tid=%u pc=0x%08X %-28s a0=0x%08X a1=0x%08X",
                       i, e.tid, e.last_pc, e.op, e.arg0, e.arg1);
@@ -2274,6 +2298,7 @@ void hle_kernel_shutdown() {
     g_sync_cv.notify_all();
 #endif
     if (g_tick_thread.joinable()) g_tick_thread.join();
+    g_cs_cache_gen.fetch_add(1, std::memory_order_release);
 }
 
 void hle_register_kernel() {

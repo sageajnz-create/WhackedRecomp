@@ -137,7 +137,7 @@ endif()
 
 if(MSVC)
     set_source_files_properties(${RUNTIME_SOURCES} PROPERTIES COMPILE_OPTIONS "/O2;/Oi")
-    # Use /O1 /Ob1 /Oi on generated 45k-line basic-block recomp units (fast compile + optimized native code)
+    # Keep /O1 /Ob1 /Oi on generated 45k-line basic-block recomp units (/O2 /Ob2 exceeded 11 min rebuild)
     set_source_files_properties(${RECOMP_SOURCES}  PROPERTIES COMPILE_OPTIONS "/O1;/Ob1;/Oi")
 else()
     target_compile_options(WhackedRecomp PRIVATE -O2 -fno-strict-aliasing -fwrapv)
