@@ -60,6 +60,7 @@ bool app_config_load(const std::string& userdata_root) {
     std::ifstream in(app_config_path(userdata_root));
     if (!in.is_open()) return false;
     std::string line;
+    bool saw_msaa_samples = false;
     while (std::getline(in, line)) {
         line = trim(line);
         if (line.empty() || line[0] == '#' || line[0] == ';' || line[0] == '[') continue;
@@ -78,6 +79,13 @@ bool app_config_load(const std::string& userdata_root) {
         else if (k == "widescreen") g_cfg.widescreen = parse_bool(v);
         else if (k == "hd720") g_cfg.hd720 = parse_bool(v);
         else if (k == "unstretched_hud") g_cfg.unstretched_hud = parse_bool(v);
+        else if (k == "render_scale") g_cfg.render_scale = std::clamp(std::atoi(v.c_str()), 50, 200);
+        else if (k == "msaa_samples") {
+            int s = std::atoi(v.c_str());
+            g_cfg.msaa_samples = (s >= 8) ? 8 : (s >= 4) ? 4 : (s >= 2) ? 2 : 1;
+            g_cfg.msaa_4x = (g_cfg.msaa_samples > 1);
+            saw_msaa_samples = true;
+        }
         else if (k == "msaa_4x") g_cfg.msaa_4x = parse_bool(v);
         else if (k == "aniso_16x") g_cfg.aniso_16x = parse_bool(v);
         else if (k == "bloom_sharpen") g_cfg.bloom_sharpen = parse_bool(v);
@@ -128,6 +136,10 @@ bool app_config_load(const std::string& userdata_root) {
         else if (k == "mp_join_code") g_cfg.mp_join_code = v;
         else if (k == "mp_upnp") g_cfg.mp_upnp = parse_bool(v);
     }
+    if (!saw_msaa_samples) {
+        g_cfg.msaa_samples = g_cfg.msaa_4x ? 4 : 1;
+    }
+    g_cfg.msaa_4x = (g_cfg.msaa_samples > 1);
     return true;
 }
 
@@ -149,7 +161,9 @@ bool app_config_save(const std::string& userdata_root) {
         << "widescreen=" << (g_cfg.widescreen ? 1 : 0) << "\n"
         << "hd720=" << (g_cfg.hd720 ? 1 : 0) << "\n"
         << "unstretched_hud=" << (g_cfg.unstretched_hud ? 1 : 0) << "\n"
-        << "msaa_4x=" << (g_cfg.msaa_4x ? 1 : 0) << "\n"
+        << "render_scale=" << g_cfg.render_scale << "\n"
+        << "msaa_samples=" << g_cfg.msaa_samples << "\n"
+        << "msaa_4x=" << (g_cfg.msaa_samples > 1 ? 1 : 0) << "\n"
         << "aniso_16x=" << (g_cfg.aniso_16x ? 1 : 0) << "\n"
         << "bloom_sharpen=" << (g_cfg.bloom_sharpen ? 1 : 0) << "\n"
         << "vsync=" << (g_cfg.vsync ? 1 : 0) << "\n"

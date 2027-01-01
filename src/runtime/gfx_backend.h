@@ -18,6 +18,8 @@ struct RendererSettings {
     int height = 720;
     bool widescreen = true;
     bool unstretched_hud = false;
+    int render_scale = 100;
+    int msaa_samples = 4;
     bool msaa_4x = true;
     bool aniso_16x = true;
     bool bloom_sharpen = true;
@@ -163,6 +165,7 @@ void gfx_set_fullscreen(bool fs);
 void gfx_release_context_for_game();
 void gfx_ensure_gl_current();
 bool gfx_is_opengl();
+bool gfx_adapter_is_low_end();
 RendererSettings& gfx_settings();
 double gfx_get_fps();
 int gfx_get_last_draw_calls();

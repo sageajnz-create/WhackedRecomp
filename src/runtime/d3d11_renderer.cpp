@@ -50,6 +50,11 @@ ID3D11Texture2D*        g_msaa_color = nullptr;
 ID3D11RenderTargetView* g_msaa_rtv = nullptr;
 ID3D11Texture2D*        g_resolve_tex = nullptr;
 UINT g_scene_samples = 1;
+int  g_scene_w = 1280;
+int  g_scene_h = 720;
+int  g_last_render_scale = 100;
+int  g_last_msaa_samples = 4;
+bool g_adapter_is_low_end = false;
 bool g_has_resolved_frame = false;
 ID3D11ShaderResourceView* g_resolve_srv = nullptr;
 ID3D11Texture2D*        g_depth_tex = nullptr;
@@ -165,24 +170,35 @@ bool create_targets(int w, int h) {
     g_has_resolved_frame = false;
     g_cfg.width = std::max(64, w);
     g_cfg.height = std::max(64, h);
+    int scale = std::clamp(g_cfg.render_scale, 50, 200);
+    g_scene_w = std::max(320, (g_cfg.width * scale) / 100);
+    g_scene_h = std::max(240, (g_cfg.height * scale) / 100);
+    g_last_render_scale = scale;
 
     ID3D11Texture2D* back = nullptr;
     if (FAILED(g_sc->GetBuffer(0, __uuidof(ID3D11Texture2D), reinterpret_cast<void**>(&back)))) return false;
     g_dev->CreateRenderTargetView(back, nullptr, &g_back_rtv);
     back->Release();
 
+    int want_samples = (g_cfg.msaa_samples >= 8) ? 8 : (g_cfg.msaa_samples >= 4) ? 4 : (g_cfg.msaa_samples >= 2) ? 2 : 1;
+    if (!g_cfg.msaa_4x && g_cfg.msaa_samples == 4 && g_last_msaa_samples == 4) {
+        // Legacy caller toggled msaa_4x off directly
+        want_samples = 1;
+    }
+    g_last_msaa_samples = g_cfg.msaa_samples;
     UINT sample_cnt = 1;
-    if (g_cfg.msaa_4x) {
+    for (int s = want_samples; s > 1; s /= 2) {
         UINT q = 0;
-        if (SUCCEEDED(g_dev->CheckMultisampleQualityLevels(DXGI_FORMAT_B8G8R8A8_UNORM, 4, &q)) && q > 0) {
-            sample_cnt = 4;
+        if (SUCCEEDED(g_dev->CheckMultisampleQualityLevels(DXGI_FORMAT_B8G8R8A8_UNORM, static_cast<UINT>(s), &q)) && q > 0) {
+            sample_cnt = static_cast<UINT>(s);
+            break;
         }
     }
     g_scene_samples = sample_cnt;
 
     D3D11_TEXTURE2D_DESC td{};
-    td.Width = static_cast<UINT>(g_cfg.width);
-    td.Height = static_cast<UINT>(g_cfg.height);
+    td.Width = static_cast<UINT>(g_scene_w);
+    td.Height = static_cast<UINT>(g_scene_h);
     td.MipLevels = 1;
     td.ArraySize = 1;
     td.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
@@ -198,8 +214,8 @@ bool create_targets(int w, int h) {
     g_dev->CreateShaderResourceView(g_resolve_tex, nullptr, &g_resolve_srv);
 
     D3D11_TEXTURE2D_DESC dd{};
-    dd.Width = static_cast<UINT>(g_cfg.width);
-    dd.Height = static_cast<UINT>(g_cfg.height);
+    dd.Width = static_cast<UINT>(g_scene_w);
+    dd.Height = static_cast<UINT>(g_scene_h);
     dd.MipLevels = 1;
     dd.ArraySize = 1;
     dd.Format = DXGI_FORMAT_D24_UNORM_S8_UINT;
@@ -757,10 +773,15 @@ bool d3d11_init(void* sdl_win, const RendererSettings& settings) {
                  g_allow_tearing ? 1 : 0,
                  disp_idx, mode.refresh_rate);
     update_presentation_mode(true);
+    g_adapter_is_low_end = use_warp;
     if (SUCCEEDED(g_dev->QueryInterface(IID_PPV_ARGS(&dxgi_device)))) {
         if (SUCCEEDED(dxgi_device->GetAdapter(&adapter))) {
             if (SUCCEEDED(adapter->GetDesc(&adapter_desc))) {
-                hle_log_note("[GFX] D3D11 adapter: %ls", adapter_desc.Description);
+                hle_log_note("[GFX] D3D11 adapter: %ls (VRAM=%llu MB)", adapter_desc.Description,
+                             static_cast<unsigned long long>(adapter_desc.DedicatedVideoMemory / (1024ull * 1024ull)));
+                if (adapter_desc.DedicatedVideoMemory > 0 && adapter_desc.DedicatedVideoMemory < 1536ull * 1024ull * 1024ull) {
+                    g_adapter_is_low_end = true;
+                }
             }
             adapter->Release();
         }
@@ -793,8 +814,9 @@ bool d3d11_init(void* sdl_win, const RendererSettings& settings) {
     ui_init_dx11(sdl_win, g_dev, g_ctx);
     g_dx_owner_tid = std::this_thread::get_id();
 
-    std::printf("[GFX] D3D11 backend ready (%dx%d, MSAA=%dx, AF=%dx, Widescreen=%s).\n",
-                g_cfg.width, g_cfg.height, g_cfg.msaa_4x ? 4 : 1, g_cfg.aniso_16x ? 16 : 1,
+    std::printf("[GFX] D3D11 backend ready (%dx%d, scale=%d%% -> %dx%d, MSAA=%ux, AF=%dx, Widescreen=%s).\n",
+                g_cfg.width, g_cfg.height, g_last_render_scale, g_scene_w, g_scene_h,
+                g_scene_samples, g_cfg.aniso_16x ? 16 : 1,
                 g_cfg.widescreen ? "16:9" : "4:3");
     return true;
 }
@@ -870,6 +892,7 @@ ID3D11DeviceContext* d3d11_context() { return g_ctx; }
 RendererSettings& d3d11_settings() { return g_cfg; }
 double d3d11_get_fps() { return g_fps; }
 int d3d11_get_last_draw_calls() { return g_last_draw_calls; }
+bool d3d11_adapter_is_low_end() { return g_adapter_is_low_end; }
 
 void d3d11_clear(uint32_t flags, uint32_t color_argb, float z, uint32_t stencil, GpuTextureObj* custom_rt) {
     if (!g_ctx) return;
@@ -1035,8 +1058,8 @@ void d3d11_draw(const DrawStateSnapshot& st) {
         ? static_cast<ID3D11DepthStencilView*>(st.custom_rt->dx_dsv) : g_depth_dsv;
     g_ctx->OMSetRenderTargets(1, &rtv, dsv);
 
-    float rt_w = (st.custom_rt) ? static_cast<float>(st.custom_rt->width)  : static_cast<float>(g_cfg.width);
-    float rt_h = (st.custom_rt) ? static_cast<float>(st.custom_rt->height) : static_cast<float>(g_cfg.height);
+    float rt_w = (st.custom_rt) ? static_cast<float>(st.custom_rt->width)  : static_cast<float>(g_scene_w);
+    float rt_h = (st.custom_rt) ? static_cast<float>(st.custom_rt->height) : static_cast<float>(g_scene_h);
     // Render-to-texture viewports are already in the guest texture's pixels.
     float sx = st.custom_rt ? 1.0f : rt_w / std::max(1.0f, st.xb_fb_w);
     float sy = st.custom_rt ? 1.0f : rt_h / std::max(1.0f, st.xb_fb_h);
@@ -1351,6 +1374,10 @@ void d3d11_present() {
     }
     drain_retired_dx_resources();
     apply_pending_dx_resize();
+    if (std::clamp(g_cfg.render_scale, 50, 200) != g_last_render_scale || g_cfg.msaa_samples != g_last_msaa_samples) {
+        g_ctx->OMSetRenderTargets(0, nullptr, nullptr);
+        create_targets(g_cfg.width, g_cfg.height);
+    }
     update_presentation_mode(false);
 
     ++g_frame_count;

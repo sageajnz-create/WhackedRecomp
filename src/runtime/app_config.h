@@ -51,6 +51,8 @@ struct AppConfig {
     bool widescreen = true;
     bool hd720 = true;
     bool unstretched_hud = false;
+    int render_scale = 100; // 50..200 (%)
+    int msaa_samples = 4;   // 1, 2, 4, 8
     bool msaa_4x = true;
     bool aniso_16x = true;
     bool bloom_sharpen = true;

@@ -16,6 +16,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <initializer_list>
 #include <string>
 #include <thread>
@@ -167,15 +168,27 @@ void test_app_config_roundtrip() {
     CHECK(cfg.renderer == "opengl" && cfg.width == 1920 && cfg.height == 800, "graphics resolution & renderer roundtrip");
     CHECK(cfg.unstretched_hud && cfg.fps_cap == 60, "unstretched_hud & legacy 240 fps cap migrates to 60");
     cfg.fps_cap = 30;
-    CHECK(app_config_save(tmp.string()), "app_config_save writes 30 fps cap");
+    cfg.render_scale = 150;
+    cfg.msaa_samples = 8;
+    CHECK(app_config_save(tmp.string()), "app_config_save writes 30 fps cap, render_scale, msaa_samples");
     cfg = AppConfig{};
-    CHECK(app_config_load(tmp.string()) && cfg.fps_cap == 30, "30 fps cap roundtrips");
+    CHECK(app_config_load(tmp.string()) && cfg.fps_cap == 30 && cfg.render_scale == 150 && cfg.msaa_samples == 8 && cfg.msaa_4x,
+          "30 fps cap, render_scale, and msaa_samples roundtrip");
     CHECK(std::fabs(cfg.sfx_volume - 0.75f) < 0.01f && std::fabs(cfg.music_volume - 0.55f) < 0.01f && cfg.muted,
           "audio volumes & mute roundtrip");
     CHECK(cfg.invert_cam_y && std::fabs(cfg.cam_sensitivity - 1.75f) < 0.01f && cfg.pad_preset == 1,
           "camera invert, sensitivity & preset roundtrip");
     CHECK(cfg.mp_mode == 2 && cfg.mp_tunnel_port == 31337 && cfg.mp_join_code == "WHK-TEST-CODE-1234",
           "multiplayer settings roundtrip");
+
+    // Legacy INI migration: msaa_4x=0 with no msaa_samples -> 1x, fps_cap=0 -> 60
+    {
+        std::ofstream legacy(app_config_path(tmp.string()));
+        legacy << "[Graphics]\nmsaa_4x=0\nfps_cap=0\n";
+    }
+    cfg = AppConfig{};
+    CHECK(app_config_load(tmp.string()) && cfg.msaa_samples == 1 && !cfg.msaa_4x && cfg.fps_cap == 60,
+          "legacy msaa_4x=0 and fps_cap=0 migrate cleanly");
 
     fs::remove_all(tmp, ec);
 }

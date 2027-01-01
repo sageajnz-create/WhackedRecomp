@@ -145,6 +145,13 @@ bool gfx_is_opengl() {
     return g_active_is_gl;
 }
 
+bool gfx_adapter_is_low_end() {
+#ifdef _WIN32
+    if (!g_active_is_gl) return d3d11_adapter_is_low_end();
+#endif
+    return false;
+}
+
 RendererSettings& gfx_settings() {
 #ifdef _WIN32
     if (!g_active_is_gl) return d3d11_settings();

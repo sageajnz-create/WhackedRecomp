@@ -210,7 +210,8 @@ void print_help() {
         "  --widescreen <0|1>         True 16:9 Hor+ widescreen (default: 1)\n"
         "  --hd720 <0|1>              Native 720p Xbox mode flag (default: 1)\n"
         "  --unstretched-hud <0|1>    Keep 2D HUD overlays 4:3 centered (default: 0)\n"
-        "  --msaa <0|1>               4x MSAA anti-aliasing (default: 1)\n"
+        "  --render-scale <50..200>   Internal 3D/scene render scale percent (default: 100)\n"
+        "  --msaa <0|1|2|4|8>         MSAA samples (0=Off, 1=4x legacy, 2/4/8x, default: 4)\n"
         "  --af <0|1>                 16x anisotropic filtering (default: 1)\n"
         "  --bloom <0|1>              Post-FX bloom & sharpen pass (default: 1)\n"
         "  --vsync <0|1>              Vertical sync (default: 1)\n"
@@ -442,7 +443,13 @@ int app_main(int argc, char** argv) {
         else if (a == "--widescreen" && i + 1 < argc) { cfg.widescreen = (std::atoi(argv[++i]) != 0); cli_gfx_override = true; }
         else if (a == "--hd720" && i + 1 < argc) { cfg.hd720 = (std::atoi(argv[++i]) != 0); cli_gfx_override = true; }
         else if (a == "--unstretched-hud" && i + 1 < argc) { cfg.unstretched_hud = (std::atoi(argv[++i]) != 0); cli_gfx_override = true; }
-        else if (a == "--msaa" && i + 1 < argc) { cfg.msaa_4x = (std::atoi(argv[++i]) != 0); cli_gfx_override = true; }
+        else if (a == "--render-scale" && i + 1 < argc) { cfg.render_scale = std::clamp(std::atoi(argv[++i]), 50, 200); cli_gfx_override = true; }
+        else if (a == "--msaa" && i + 1 < argc) {
+            int m = std::atoi(argv[++i]);
+            cfg.msaa_samples = (m == 0) ? 1 : (m == 1) ? 4 : (m >= 8 ? 8 : (m >= 4 ? 4 : 2));
+            cfg.msaa_4x = (cfg.msaa_samples > 1);
+            cli_gfx_override = true;
+        }
         else if (a == "--af" && i + 1 < argc) { cfg.aniso_16x = (std::atoi(argv[++i]) != 0); cli_gfx_override = true; }
         else if (a == "--bloom" && i + 1 < argc) { cfg.bloom_sharpen = (std::atoi(argv[++i]) != 0); cli_gfx_override = true; }
         else if (a == "--vsync" && i + 1 < argc) { cfg.vsync = (std::atoi(argv[++i]) != 0); cli_gfx_override = true; }
@@ -623,7 +630,9 @@ int app_main(int argc, char** argv) {
     rcfg.height          = std::max(480, cfg.height);
     rcfg.widescreen      = cfg.widescreen;
     rcfg.unstretched_hud = cfg.unstretched_hud;
-    rcfg.msaa_4x         = cfg.msaa_4x;
+    rcfg.render_scale    = std::clamp(cfg.render_scale, 50, 200);
+    rcfg.msaa_samples    = cfg.msaa_samples;
+    rcfg.msaa_4x         = (cfg.msaa_samples > 1);
     rcfg.aniso_16x       = cfg.aniso_16x;
     rcfg.bloom_sharpen   = cfg.bloom_sharpen;
     rcfg.vsync           = cfg.vsync;
@@ -639,6 +648,21 @@ int app_main(int argc, char** argv) {
         SDL_DestroyWindow(g_sdl_win);
         SDL_Quit();
         return 1;
+    }
+
+    if (!had_config && !cli_gfx_override && gfx_adapter_is_low_end()) {
+        cfg.render_scale = 75;
+        cfg.msaa_samples = 1;
+        cfg.msaa_4x = false;
+        cfg.aniso_16x = false;
+        cfg.bloom_sharpen = false;
+        auto& gs = gfx_settings();
+        gs.render_scale = 75;
+        gs.msaa_samples = 1;
+        gs.msaa_4x = false;
+        gs.aniso_16x = false;
+        gs.bloom_sharpen = false;
+        log_note("[GFX] Auto-selected Low quality preset for low-VRAM or software adapter.");
     }
 
     ui_set_userdata_root(userdata_root);

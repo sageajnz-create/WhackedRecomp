@@ -24,6 +24,7 @@ void d3d11_retire_texture(GpuTextureObj* tex);
 void d3d11_retire_buffer(uint32_t obj_va);
 double d3d11_get_fps();
 int d3d11_get_last_draw_calls();
+bool d3d11_adapter_is_low_end();
 void* d3d11_create_ui_texture_rgba(const uint8_t* rgba, int w, int h);
 void  d3d11_destroy_ui_texture(void* tex_handle);
 #endif

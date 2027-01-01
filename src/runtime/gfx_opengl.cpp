@@ -124,6 +124,10 @@ void drain_retired_gl_resources() {
 GLuint g_msaa_fbo = 0, g_msaa_color_rbo = 0, g_msaa_ds_rbo = 0;
 GLuint g_resolve_fbo = 0, g_resolve_tex = 0;
 int g_fb_samples = 1;
+int g_scene_w = 1280;
+int g_scene_h = 720;
+int g_last_render_scale = 100;
+int g_last_msaa_samples = 4;
 
 GLuint g_white_tex = 0;
 GLuint g_white_tex_3d = 0;
@@ -254,31 +258,38 @@ bool create_targets(int w, int h) {
     g_has_resolved_frame = false;
     g_cfg.width = std::max(64, w);
     g_cfg.height = std::max(64, h);
+    int scale = std::clamp(g_cfg.render_scale, 50, 200);
+    g_scene_w = std::max(320, (g_cfg.width * scale) / 100);
+    g_scene_h = std::max(240, (g_cfg.height * scale) / 100);
+    g_last_render_scale = scale;
 
     GLint max_s = 1;
     glGetIntegerv(GL_MAX_SAMPLES, &max_s);
-    g_fb_samples = g_cfg.msaa_4x ? std::min<int>(4, std::max<int>(1, max_s)) : 1;
+    int want_s = (g_cfg.msaa_samples >= 8) ? 8 : (g_cfg.msaa_samples >= 4) ? 4 : (g_cfg.msaa_samples >= 2) ? 2 : 1;
+    if (!g_cfg.msaa_4x && g_cfg.msaa_samples == 4 && g_last_msaa_samples == 4) want_s = 1;
+    g_last_msaa_samples = g_cfg.msaa_samples;
+    g_fb_samples = std::min<int>(want_s, std::max<int>(1, max_s));
 
     gl.glGenFramebuffers(1, &g_msaa_fbo);
     gl.glBindFramebuffer(GL_FRAMEBUFFER, g_msaa_fbo);
 
     gl.glGenRenderbuffers(1, &g_msaa_color_rbo);
     gl.glBindRenderbuffer(GL_RENDERBUFFER, g_msaa_color_rbo);
-    if (g_fb_samples > 1) gl.glRenderbufferStorageMultisample(GL_RENDERBUFFER, g_fb_samples, GL_RGBA8, g_cfg.width, g_cfg.height);
-    else gl.glRenderbufferStorage(GL_RENDERBUFFER, GL_RGBA8, g_cfg.width, g_cfg.height);
+    if (g_fb_samples > 1) gl.glRenderbufferStorageMultisample(GL_RENDERBUFFER, g_fb_samples, GL_RGBA8, g_scene_w, g_scene_h);
+    else gl.glRenderbufferStorage(GL_RENDERBUFFER, GL_RGBA8, g_scene_w, g_scene_h);
     gl.glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_RENDERBUFFER, g_msaa_color_rbo);
 
     gl.glGenRenderbuffers(1, &g_msaa_ds_rbo);
     gl.glBindRenderbuffer(GL_RENDERBUFFER, g_msaa_ds_rbo);
-    if (g_fb_samples > 1) gl.glRenderbufferStorageMultisample(GL_RENDERBUFFER, g_fb_samples, GL_DEPTH24_STENCIL8, g_cfg.width, g_cfg.height);
-    else gl.glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH24_STENCIL8, g_cfg.width, g_cfg.height);
+    if (g_fb_samples > 1) gl.glRenderbufferStorageMultisample(GL_RENDERBUFFER, g_fb_samples, GL_DEPTH24_STENCIL8, g_scene_w, g_scene_h);
+    else gl.glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH24_STENCIL8, g_scene_w, g_scene_h);
     gl.glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT, GL_RENDERBUFFER, g_msaa_ds_rbo);
 
     gl.glGenFramebuffers(1, &g_resolve_fbo);
     gl.glBindFramebuffer(GL_FRAMEBUFFER, g_resolve_fbo);
     glGenTextures(1, &g_resolve_tex);
     glBindTexture(GL_TEXTURE_2D, g_resolve_tex);
-    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, g_cfg.width, g_cfg.height, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, g_scene_w, g_scene_h, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
     gl.glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, g_resolve_tex, 0);
@@ -892,8 +903,8 @@ void gl_draw(const DrawStateSnapshot& st) {
     GLuint fbo = (to_rt && st.custom_rt->gl_fbo) ? st.custom_rt->gl_fbo : g_msaa_fbo;
     gl.glBindFramebuffer(GL_FRAMEBUFFER, fbo);
 
-    int rt_w = to_rt ? static_cast<int>(st.custom_rt->width)  : g_cfg.width;
-    int rt_h = to_rt ? static_cast<int>(st.custom_rt->height) : g_cfg.height;
+    int rt_w = to_rt ? static_cast<int>(st.custom_rt->width)  : g_scene_w;
+    int rt_h = to_rt ? static_cast<int>(st.custom_rt->height) : g_scene_h;
     // Render-to-texture viewports are already in the guest texture's pixels.
     float sx = to_rt ? 1.0f : static_cast<float>(rt_w) / std::max(1.0f, st.xb_fb_w);
     float sy = to_rt ? 1.0f : static_cast<float>(rt_h) / std::max(1.0f, st.xb_fb_h);
@@ -1251,6 +1262,9 @@ void gl_present() {
     int pw = g_pending_resize_w.exchange(0);
     int ph = g_pending_resize_h.exchange(0);
     if (pw > 0 && ph > 0) create_targets(pw, ph);
+    else if (std::clamp(g_cfg.render_scale, 50, 200) != g_last_render_scale || g_cfg.msaa_samples != g_last_msaa_samples) {
+        create_targets(g_cfg.width, g_cfg.height);
+    }
     auto& gl = whacked_gl();
 
     ++g_frame_count;
@@ -1273,7 +1287,7 @@ void gl_present() {
     if (!launcher_active && (g_draw_calls > 0 || g_clear_calls > 0)) {
         gl.glBindFramebuffer(GL_READ_FRAMEBUFFER, g_msaa_fbo);
         gl.glBindFramebuffer(GL_DRAW_FRAMEBUFFER, g_resolve_fbo);
-        gl.glBlitFramebuffer(0, 0, g_cfg.width, g_cfg.height, 0, 0, g_cfg.width, g_cfg.height, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+        gl.glBlitFramebuffer(0, 0, g_scene_w, g_scene_h, 0, 0, g_scene_w, g_scene_h, GL_COLOR_BUFFER_BIT, GL_NEAREST);
         g_has_resolved_frame = true;
     }
     if (g_draw_calls > 0) {

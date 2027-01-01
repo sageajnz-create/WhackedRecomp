@@ -398,8 +398,11 @@ void sync_buffers_from_config() {
 void push_gfx_settings_to_renderer(bool resize_window) {
     auto& cfg = app_config();
     auto& gs = gfx_settings();
+    cfg.msaa_4x        = (cfg.msaa_samples > 1);
     gs.widescreen      = cfg.widescreen;
     gs.unstretched_hud = cfg.unstretched_hud;
+    gs.render_scale    = std::clamp(cfg.render_scale, 50, 200);
+    gs.msaa_samples    = cfg.msaa_samples;
     gs.msaa_4x         = cfg.msaa_4x;
     gs.aniso_16x       = cfg.aniso_16x;
     gs.bloom_sharpen   = cfg.bloom_sharpen;
@@ -486,13 +489,53 @@ void render_graphics_tab() {
 
     if (ImGui::Checkbox("Unstretched 4:3 HUD Overlay", &cfg.unstretched_hud)) push_gfx_settings_to_renderer(false);
     ImGui::SameLine(dp(310.0f));
-    if (ImGui::Checkbox("4x MSAA Anti-Aliasing", &cfg.msaa_4x)) push_gfx_settings_to_renderer(false);
-
     if (ImGui::Checkbox("16x Anisotropic Filtering", &cfg.aniso_16x)) push_gfx_settings_to_renderer(false);
-    ImGui::SameLine(dp(310.0f));
-    if (ImGui::Checkbox("Post-FX Bloom & Sharpen", &cfg.bloom_sharpen)) push_gfx_settings_to_renderer(false);
 
+    if (ImGui::Checkbox("Post-FX Bloom & Sharpen", &cfg.bloom_sharpen)) push_gfx_settings_to_renderer(false);
+    ImGui::SameLine(dp(310.0f));
     if (ImGui::Checkbox("Vertical Sync (VSync)", &cfg.vsync)) push_gfx_settings_to_renderer(false);
+
+    ImGui::Spacing();
+    ImGui::TextColored(ImVec4(0.24f, 0.90f, 0.45f, 1.0f), "Quality & Performance Scaling");
+    ImGui::Separator();
+    ImGui::Spacing();
+
+    int preset_idx = 4; // Custom
+    if (cfg.render_scale == 75 && cfg.msaa_samples == 1 && !cfg.aniso_16x && !cfg.bloom_sharpen) preset_idx = 0;
+    else if (cfg.render_scale == 100 && cfg.msaa_samples == 2 && cfg.aniso_16x && cfg.bloom_sharpen) preset_idx = 1;
+    else if (cfg.render_scale == 100 && cfg.msaa_samples == 4 && cfg.aniso_16x && cfg.bloom_sharpen) preset_idx = 2;
+    else if (cfg.render_scale == 150 && cfg.msaa_samples == 4 && cfg.aniso_16x && cfg.bloom_sharpen) preset_idx = 3;
+
+    const char* preset_items[] = {"Low (75%, MSAA Off)", "Medium (100%, MSAA 2x)", "High (100%, MSAA 4x)", "Ultra (150%, MSAA 4x)", "Custom"};
+    ImGui::SetNextItemWidth(dp(260.0f));
+    if (ImGui::Combo("Quality Preset", &preset_idx, preset_items, 5)) {
+        if (preset_idx == 0)      { cfg.render_scale = 75;  cfg.msaa_samples = 1; cfg.aniso_16x = false; cfg.bloom_sharpen = false; }
+        else if (preset_idx == 1) { cfg.render_scale = 100; cfg.msaa_samples = 2; cfg.aniso_16x = true;  cfg.bloom_sharpen = true; }
+        else if (preset_idx == 2) { cfg.render_scale = 100; cfg.msaa_samples = 4; cfg.aniso_16x = true;  cfg.bloom_sharpen = true; }
+        else if (preset_idx == 3) { cfg.render_scale = 150; cfg.msaa_samples = 4; cfg.aniso_16x = true;  cfg.bloom_sharpen = true; }
+        push_gfx_settings_to_renderer(false);
+    }
+
+    static const int kScales[] = {50, 75, 100, 125, 150, 200};
+    const char* scale_labels[] = {"50% (Performance)", "75%", "100% (Native)", "125%", "150%", "200% (Supersample)"};
+    int scale_idx = 2;
+    for (int i = 0; i < 6; ++i) if (kScales[i] == cfg.render_scale) scale_idx = i;
+    ImGui::SetNextItemWidth(dp(260.0f));
+    if (ImGui::Combo("Internal Render Scale", &scale_idx, scale_labels, 6)) {
+        cfg.render_scale = kScales[scale_idx];
+        push_gfx_settings_to_renderer(false);
+    }
+
+    static const int kMsaaVals[] = {1, 2, 4, 8};
+    const char* msaa_labels[] = {"Off (1x)", "2x MSAA", "4x MSAA", "8x MSAA"};
+    int msaa_idx = 2;
+    for (int i = 0; i < 4; ++i) if (kMsaaVals[i] == cfg.msaa_samples) msaa_idx = i;
+    ImGui::SetNextItemWidth(dp(260.0f));
+    if (ImGui::Combo("Anti-Aliasing (MSAA)", &msaa_idx, msaa_labels, 4)) {
+        cfg.msaa_samples = kMsaaVals[msaa_idx];
+        push_gfx_settings_to_renderer(false);
+    }
+
     ImGui::SetNextItemWidth(dp(260.0f));
     const char* cap_items[] = {"60 FPS (Original)", "30 FPS (Battery / Low-End)"};
     int cap_idx = (cfg.fps_cap > 0 && cfg.fps_cap <= 35) ? 1 : 0;
