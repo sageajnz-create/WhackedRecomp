@@ -9,6 +9,7 @@
 #include "perf_stats.h"
 #include "xbox_mem.h"
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <cstring>
@@ -17,7 +18,9 @@
 #include <mutex>
 #include <sstream>
 #include <string>
+#include <thread>
 #include <unordered_map>
+#include <unordered_set>
 
 namespace fs = std::filesystem;
 
@@ -31,6 +34,71 @@ std::string g_cache_dir;
 std::mutex g_sh_mtx;
 std::unordered_map<uint64_t, Nv2aCompiledVS> g_vs_cache;
 std::unordered_map<uint64_t, Nv2aCompiledPS> g_ps_cache;
+
+// Content-hash owners: multiple cache keys that produce identical HLSL/GLSL source
+// share the exact same GPU shader handle; only these maps release handles at shutdown.
+struct OwnedVS {
+    void* dx_vs = nullptr;
+    void* dx_il = nullptr;
+    uint32_t gl_vs = 0;
+};
+struct OwnedPS {
+    void* dx_ps = nullptr;
+    uint32_t gl_ps = 0;
+};
+std::unordered_map<uint64_t, OwnedVS> g_vs_by_src;
+std::unordered_map<uint64_t, OwnedPS> g_ps_by_src;
+
+// Background DXBC disk-cache preload (file I/O off the render thread)
+std::mutex g_preload_mtx;
+std::unordered_map<std::string, std::vector<uint8_t>> g_preloaded_dxbc;
+std::thread g_preload_thr;
+std::thread g_warmup_thr;
+std::atomic<bool> g_warmup_stop{false};
+
+// Recorded canonical fixed-function shader keys (no game microcode)
+std::mutex g_ff_key_mtx;
+std::unordered_set<uint64_t> g_recorded_ff_ps_keys;
+std::unordered_set<uint32_t> g_recorded_ff_vs_fvfs;
+
+void record_ff_ps_key_disk(uint64_t hash, const Nv2aFFPSKey& c) {
+    if (g_cache_dir.empty()) return;
+    std::lock_guard<std::mutex> lk(g_ff_key_mtx);
+    if (!g_recorded_ff_ps_keys.insert(hash).second) return;
+    std::error_code ec;
+    fs::create_directories(g_cache_dir, ec);
+    std::ofstream f(fs::path(g_cache_dir) / "ff_keys.txt", std::ios::app);
+    if (!f.is_open()) return;
+    f << "P";
+    for (int s = 0; s < 4; ++s) {
+        f << " " << std::hex << c.stage_color_op[s]
+          << " " << c.stage_color_arg1[s]
+          << " " << c.stage_color_arg2[s]
+          << " " << c.stage_alpha_op[s]
+          << " " << c.stage_alpha_arg1[s]
+          << " " << c.stage_alpha_arg2[s];
+    }
+    f << " " << static_cast<unsigned>(c.tex_bound_mask)
+      << " " << static_cast<unsigned>(c.tex_is_cube_mask)
+      << " " << static_cast<unsigned>(c.tex_is_volume_mask)
+      << " " << static_cast<unsigned>(c.alpha_test_enable)
+      << " " << static_cast<unsigned>(c.alpha_func)
+      << " " << static_cast<unsigned>(c.fog_enable)
+      << " " << static_cast<unsigned>(c.has_specular)
+      << std::dec << "\n";
+}
+
+void record_ff_vs_fvf_disk(uint32_t fvf) {
+    if (g_cache_dir.empty()) return;
+    std::lock_guard<std::mutex> lk(g_ff_key_mtx);
+    if (!g_recorded_ff_vs_fvfs.insert(fvf).second) return;
+    std::error_code ec;
+    fs::create_directories(g_cache_dir, ec);
+    std::ofstream f(fs::path(g_cache_dir) / "ff_keys.txt", std::ios::app);
+    if (f.is_open()) {
+        f << "V " << std::hex << fvf << std::dec << "\n";
+    }
+}
 
 uint64_t fnv1a_bytes(const void* data, size_t len, uint64_t seed = 0xcbf29ce484222325ull) {
     const uint8_t* p = static_cast<const uint8_t*>(data);
@@ -93,32 +161,82 @@ DXGI_FORMAT vsdt_to_dxgi(uint8_t type) {
     }
 }
 
-std::string cache_file_path(const char* prefix, uint64_t key) {
-    if (g_cache_dir.empty()) return {};
+std::string cache_file_name(const char* prefix, uint64_t key) {
     char buf[64];
     std::snprintf(buf, sizeof(buf), "%s_v5_%016llX.dxbc", prefix, static_cast<unsigned long long>(key));
-    return (fs::path(g_cache_dir) / buf).string();
+    return buf;
+}
+
+std::string cache_file_path(const char* prefix, uint64_t key) {
+    if (g_cache_dir.empty()) return {};
+    return (fs::path(g_cache_dir) / cache_file_name(prefix, key)).string();
 }
 
 bool load_cached_dxbc(const char* prefix, uint64_t key, std::vector<uint8_t>& out_bytes) {
-    std::string p = cache_file_path(prefix, key);
-    if (p.empty()) return false;
+    if (g_cache_dir.empty()) return false;
+    std::string fname = cache_file_name(prefix, key);
+    {
+        std::lock_guard<std::mutex> lk(g_preload_mtx);
+        auto it = g_preloaded_dxbc.find(fname);
+        if (it != g_preloaded_dxbc.end()) {
+            out_bytes = it->second;
+            return !out_bytes.empty();
+        }
+    }
+    std::string p = (fs::path(g_cache_dir) / fname).string();
     std::ifstream f(p, std::ios::binary | std::ios::ate);
     if (!f.is_open()) return false;
     std::streamsize sz = f.tellg();
     if (sz <= 16) return false;
     f.seekg(0);
     out_bytes.resize(static_cast<size_t>(sz));
-    return static_cast<bool>(f.read(reinterpret_cast<char*>(out_bytes.data()), sz));
+    if (!f.read(reinterpret_cast<char*>(out_bytes.data()), sz)) return false;
+    {
+        std::lock_guard<std::mutex> lk(g_preload_mtx);
+        g_preloaded_dxbc[fname] = out_bytes;
+    }
+    return true;
 }
 
 void save_cached_dxbc(const char* prefix, uint64_t key, const void* data, size_t sz) {
-    std::string p = cache_file_path(prefix, key);
-    if (p.empty() || !data || sz == 0) return;
+    if (g_cache_dir.empty() || !data || sz == 0) return;
+    std::string fname = cache_file_name(prefix, key);
+    {
+        std::lock_guard<std::mutex> lk(g_preload_mtx);
+        const uint8_t* b = static_cast<const uint8_t*>(data);
+        g_preloaded_dxbc[fname].assign(b, b + sz);
+    }
+    std::string p = (fs::path(g_cache_dir) / fname).string();
     std::error_code ec;
     fs::create_directories(g_cache_dir, ec);
     std::ofstream f(p, std::ios::binary);
     if (f.is_open()) f.write(static_cast<const char*>(data), static_cast<std::streamsize>(sz));
+}
+
+void preload_dxbc_dir(const std::string& dir) {
+    std::error_code ec;
+    if (dir.empty() || !fs::exists(dir, ec)) return;
+    size_t loaded = 0;
+    for (const auto& entry : fs::directory_iterator(dir, ec)) {
+        if (g_warmup_stop.load(std::memory_order_acquire)) break;
+        if (!entry.is_regular_file(ec)) continue;
+        std::string fn = entry.path().filename().string();
+        if (fn.size() < 12 || fn.find("_v5_") == std::string::npos || fn.substr(fn.size() - 5) != ".dxbc") continue;
+        std::ifstream f(entry.path(), std::ios::binary | std::ios::ate);
+        if (!f.is_open()) continue;
+        std::streamsize sz = f.tellg();
+        if (sz <= 16 || sz > 4 * 1024 * 1024) continue;
+        f.seekg(0);
+        std::vector<uint8_t> bytes(static_cast<size_t>(sz));
+        if (f.read(reinterpret_cast<char*>(bytes.data()), sz)) {
+            std::lock_guard<std::mutex> lk(g_preload_mtx);
+            g_preloaded_dxbc.emplace(std::move(fn), std::move(bytes));
+            ++loaded;
+        }
+    }
+    if (loaded > 0) {
+        std::printf("[SHADER] Preloaded %zu DXBC entries into memory.\n", loaded);
+    }
 }
 
 bool compile_hlsl(const std::string& src, const char* entry, const char* target,
@@ -1114,32 +1232,123 @@ std::string generate_ff_ps(const Nv2aFFPSKey& cfg, bool glsl) {
 
 } // namespace
 
-void nv2a_shaders_init(void* dx_dev_or_null, bool opengl_mode, const std::string& cache_dir) {
-    std::lock_guard<std::mutex> lk(g_sh_mtx);
-#ifdef _WIN32
-    g_dx_dev = static_cast<ID3D11Device*>(dx_dev_or_null);
-#else
-    (void)dx_dev_or_null;
-#endif
-    g_gl_mode = opengl_mode;
-    g_cache_dir = cache_dir;
-    if (!g_cache_dir.empty()) {
-        std::error_code ec;
-        fs::create_directories(g_cache_dir, ec);
+void warmup_ff_keys_file(const fs::path& path) {
+    std::error_code ec;
+    if (!fs::exists(path, ec)) return;
+    std::ifstream f(path);
+    if (!f.is_open()) return;
+    size_t warmed = 0;
+    std::string line;
+    while (!g_warmup_stop.load(std::memory_order_acquire) && std::getline(f, line)) {
+        if (line.empty() || line[0] == '#') continue;
+        std::istringstream iss(line);
+        std::string tag;
+        iss >> tag;
+        if (tag == "P") {
+            Nv2aFFPSKey k{};
+            bool ok = true;
+            for (int s = 0; s < 4 && ok; ++s) {
+                unsigned cop = 0, ca1 = 0, ca2 = 0, aop = 0, aa1 = 0, aa2 = 0;
+                if (!(iss >> std::hex >> cop >> ca1 >> ca2 >> aop >> aa1 >> aa2)) { ok = false; break; }
+                k.stage_color_op[s]   = cop;
+                k.stage_color_arg1[s] = ca1;
+                k.stage_color_arg2[s] = ca2;
+                k.stage_alpha_op[s]   = aop;
+                k.stage_alpha_arg1[s] = aa1;
+                k.stage_alpha_arg2[s] = aa2;
+            }
+            unsigned tb = 0, tc = 0, tv = 0, ae = 0, af = 0, fe = 0, sp = 0;
+            if (ok && (iss >> std::hex >> tb >> tc >> tv >> ae >> af >> fe >> sp)) {
+                k.tex_bound_mask     = static_cast<uint8_t>(tb);
+                k.tex_is_cube_mask   = static_cast<uint8_t>(tc);
+                k.tex_is_volume_mask = static_cast<uint8_t>(tv);
+                k.alpha_test_enable  = static_cast<uint8_t>(ae);
+                k.alpha_func         = static_cast<uint8_t>(af);
+                k.fog_enable         = static_cast<uint8_t>(fe);
+                k.has_specular       = static_cast<uint8_t>(sp);
+                if (nv2a_get_ff_ps(k)) ++warmed;
+                std::lock_guard<std::mutex> fk(g_ff_key_mtx);
+                g_recorded_ff_ps_keys.insert(nv2a_hash_ff_ps_key(k));
+            }
+        } else if (tag == "V") {
+            uint32_t fvf = 0;
+            if (iss >> std::hex >> fvf) {
+                if (nv2a_get_ff_vs(nv2a_decl_from_fvf(fvf))) ++warmed;
+                std::lock_guard<std::mutex> fk(g_ff_key_mtx);
+                g_recorded_ff_vs_fvfs.insert(fvf);
+            }
+        }
+    }
+    if (warmed > 0) {
+        std::printf("[SHADER] Warmed %zu fixed-function shaders from %s.\n", warmed, path.string().c_str());
     }
 }
 
+void nv2a_shaders_init(void* dx_dev_or_null, bool opengl_mode, const std::string& cache_dir) {
+    {
+        std::lock_guard<std::mutex> lk(g_sh_mtx);
+#ifdef _WIN32
+        g_dx_dev = static_cast<ID3D11Device*>(dx_dev_or_null);
+#else
+        (void)dx_dev_or_null;
+#endif
+        g_gl_mode = opengl_mode;
+        g_cache_dir = cache_dir;
+        if (!g_cache_dir.empty()) {
+            std::error_code ec;
+            fs::create_directories(g_cache_dir, ec);
+        }
+    }
+    g_warmup_stop.store(false, std::memory_order_release);
+#ifdef _WIN32
+    if (!opengl_mode && dx_dev_or_null) {
+        std::string cdir = cache_dir;
+        if (!cdir.empty()) {
+            g_preload_thr = std::thread([cdir]() { preload_dxbc_dir(cdir); });
+        }
+        g_warmup_thr = std::thread([cdir]() {
+            char exe[MAX_PATH]{};
+            GetModuleFileNameA(nullptr, exe, MAX_PATH);
+            fs::path exe_dir = fs::path(exe).parent_path();
+            std::error_code ec;
+            std::vector<fs::path> key_files{
+                exe_dir / "assets" / "shader_keys" / "ff_keys.txt",
+                exe_dir / ".." / "assets" / "shader_keys" / "ff_keys.txt",
+                fs::current_path(ec) / "assets" / "shader_keys" / "ff_keys.txt"
+            };
+            for (const auto& p : key_files) {
+                if (g_warmup_stop.load(std::memory_order_acquire)) return;
+                if (fs::exists(p, ec)) {
+                    warmup_ff_keys_file(p);
+                    break;
+                }
+            }
+            if (!cdir.empty() && !g_warmup_stop.load(std::memory_order_acquire)) {
+                warmup_ff_keys_file(fs::path(cdir) / "ff_keys.txt");
+            }
+        });
+    }
+#endif
+}
+
 void nv2a_shaders_shutdown() {
+    g_warmup_stop.store(true, std::memory_order_release);
+    if (g_warmup_thr.joinable()) g_warmup_thr.join();
+    if (g_preload_thr.joinable()) g_preload_thr.join();
+    {
+        std::lock_guard<std::mutex> lk(g_preload_mtx);
+        g_preloaded_dxbc.clear();
+    }
     std::lock_guard<std::mutex> lk(g_sh_mtx);
     auto& gl = whacked_gl();
-    for (auto& kv : g_vs_cache) {
+    for (auto& kv : g_vs_by_src) {
 #ifdef _WIN32
         if (kv.second.dx_il) static_cast<ID3D11InputLayout*>(kv.second.dx_il)->Release();
         if (kv.second.dx_vs) static_cast<ID3D11VertexShader*>(kv.second.dx_vs)->Release();
 #endif
         if (kv.second.gl_vs && gl.glDeleteShader) gl.glDeleteShader(kv.second.gl_vs);
     }
-    for (auto& kv : g_ps_cache) {
+    for (auto& kv : g_ps_by_src) {
 #ifdef _WIN32
         if (kv.second.dx_ps) static_cast<ID3D11PixelShader*>(kv.second.dx_ps)->Release();
 #endif
@@ -1147,6 +1356,13 @@ void nv2a_shaders_shutdown() {
     }
     g_vs_cache.clear();
     g_ps_cache.clear();
+    g_vs_by_src.clear();
+    g_ps_by_src.clear();
+    {
+        std::lock_guard<std::mutex> fk(g_ff_key_mtx);
+        g_recorded_ff_ps_keys.clear();
+        g_recorded_ff_vs_fvfs.clear();
+    }
 #ifdef _WIN32
     g_dx_dev = nullptr;
 #endif
@@ -1250,15 +1466,27 @@ const Nv2aCompiledVS* nv2a_get_xvu_vs(const Nv2aVertexDecl& decl, const uint8_t*
     uint16_t nins = static_cast<uint16_t>(xvu_bytes[2] | (xvu_bytes[3] << 8));
     if (byte_len < static_cast<size_t>(4 + nins * 16)) return nullptr;
 
-    uint64_t key = fnv1a_bytes(xvu_bytes, 4 + nins * 16, 0x58565532ull);
+    uint64_t decl_hash = 0x4445434Cull;
     for (const auto& e : decl.elements) {
         uint32_t pack = (e.stream << 24) | (e.reg << 16) | (e.type << 8) | (e.offset & 0xFF);
-        key = fnv1a_bytes(&pack, 4, key);
+        decl_hash = fnv1a_bytes(&pack, 4, decl_hash);
     }
+    uint64_t key = fnv1a_bytes(xvu_bytes, 4 + nins * 16, 0x58565532ull);
+    key = fnv1a_bytes(&decl_hash, sizeof(decl_hash), key);
 
-    std::lock_guard<std::mutex> lk(g_sh_mtx);
-    auto it = g_vs_cache.find(key);
-    if (it != g_vs_cache.end()) return &it->second;
+    bool gl_mode = false;
+#ifdef _WIN32
+    ID3D11Device* dx_dev = nullptr;
+#endif
+    {
+        std::lock_guard<std::mutex> lk(g_sh_mtx);
+        auto it = g_vs_cache.find(key);
+        if (it != g_vs_cache.end()) return &it->second;
+        gl_mode = g_gl_mode;
+#ifdef _WIN32
+        dx_dev = g_dx_dev;
+#endif
+    }
 
     bool has_viewport_epilogue = false;
     for (uint16_t k = 0; k < nins; ++k) {
@@ -1269,22 +1497,41 @@ const Nv2aCompiledVS* nv2a_get_xvu_vs(const Nv2aVertexDecl& decl, const uint8_t*
     }
     bool is_screenspace = !has_viewport_epilogue;
 
+    std::string src = generate_xvu_vs(decl, xvu_bytes, nins, has_viewport_epilogue, is_screenspace, gl_mode);
+    uint64_t src_key = fnv1a_bytes(src.data(), src.size(), decl_hash ^ 0x56535331ull);
+
+    {
+        std::lock_guard<std::mutex> lk(g_sh_mtx);
+        auto it = g_vs_cache.find(key);
+        if (it != g_vs_cache.end()) return &it->second;
+        auto sit = g_vs_by_src.find(src_key);
+        if (sit != g_vs_by_src.end()) {
+            Nv2aCompiledVS alias{};
+            alias.key = key;
+            alias.is_screenspace = is_screenspace;
+            alias.decl = decl;
+            alias.dx_vs = sit->second.dx_vs;
+            alias.dx_il = sit->second.dx_il;
+            alias.gl_vs = sit->second.gl_vs;
+            g_vs_cache[key] = std::move(alias);
+            return &g_vs_cache[key];
+        }
+    }
+
     Nv2aCompiledVS res{};
     res.key = key;
     res.is_screenspace = is_screenspace;
     res.decl = decl;
 
-    if (g_gl_mode) {
-        std::string src = generate_xvu_vs(decl, xvu_bytes, nins, has_viewport_epilogue, is_screenspace, true);
+    if (gl_mode) {
         res.gl_vs = compile_gl_shader(GL_VERTEX_SHADER, src);
     }
 #ifdef _WIN32
-    else if (g_dx_dev) {
-        std::string src = generate_xvu_vs(decl, xvu_bytes, nins, has_viewport_epilogue, is_screenspace, false);
+    else if (dx_dev) {
         std::vector<uint8_t> bytecode;
         if (compile_hlsl(src, "main", "vs_5_0", "xvu_vs", key, bytecode)) {
             ID3D11VertexShader* vs = nullptr;
-            if (SUCCEEDED(g_dx_dev->CreateVertexShader(bytecode.data(), bytecode.size(), nullptr, &vs))) {
+            if (SUCCEEDED(dx_dev->CreateVertexShader(bytecode.data(), bytecode.size(), nullptr, &vs))) {
                 res.dx_vs = vs;
                 res.dx_il = build_dx_input_layout(decl, bytecode.data(), bytecode.size());
             }
@@ -1295,38 +1542,93 @@ const Nv2aCompiledVS* nv2a_get_xvu_vs(const Nv2aVertexDecl& decl, const uint8_t*
         return nullptr;
     }
 
+    std::lock_guard<std::mutex> lk(g_sh_mtx);
+    auto it = g_vs_cache.find(key);
+    if (it != g_vs_cache.end()) {
+#ifdef _WIN32
+        if (res.dx_il) static_cast<ID3D11InputLayout*>(res.dx_il)->Release();
+        if (res.dx_vs) static_cast<ID3D11VertexShader*>(res.dx_vs)->Release();
+#endif
+        if (res.gl_vs && whacked_gl().glDeleteShader) whacked_gl().glDeleteShader(res.gl_vs);
+        return &it->second;
+    }
+    auto sit = g_vs_by_src.find(src_key);
+    if (sit != g_vs_by_src.end()) {
+#ifdef _WIN32
+        if (res.dx_il) static_cast<ID3D11InputLayout*>(res.dx_il)->Release();
+        if (res.dx_vs) static_cast<ID3D11VertexShader*>(res.dx_vs)->Release();
+#endif
+        if (res.gl_vs && whacked_gl().glDeleteShader) whacked_gl().glDeleteShader(res.gl_vs);
+        res.dx_vs = sit->second.dx_vs;
+        res.dx_il = sit->second.dx_il;
+        res.gl_vs = sit->second.gl_vs;
+    } else {
+        g_vs_by_src[src_key] = OwnedVS{res.dx_vs, res.dx_il, res.gl_vs};
+    }
     g_vs_cache[key] = std::move(res);
     return &g_vs_cache[key];
 }
 
 const Nv2aCompiledVS* nv2a_get_ff_vs(const Nv2aVertexDecl& decl) {
-    uint64_t key = fnv1a_bytes(&decl.fvf, 4, 0x46465654ull);
+    uint64_t decl_hash = fnv1a_bytes(&decl.fvf, 4, 0x46465654ull);
     for (const auto& e : decl.elements) {
         uint32_t pack = (e.stream << 24) | (e.reg << 16) | (e.type << 8) | (e.offset & 0xFF);
-        key = fnv1a_bytes(&pack, 4, key);
+        decl_hash = fnv1a_bytes(&pack, 4, decl_hash);
+    }
+    uint64_t key = decl_hash;
+
+    bool gl_mode = false;
+#ifdef _WIN32
+    ID3D11Device* dx_dev = nullptr;
+#endif
+    {
+        std::lock_guard<std::mutex> lk(g_sh_mtx);
+        auto it = g_vs_cache.find(key);
+        if (it != g_vs_cache.end()) return &it->second;
+        gl_mode = g_gl_mode;
+#ifdef _WIN32
+        dx_dev = g_dx_dev;
+#endif
     }
 
-    std::lock_guard<std::mutex> lk(g_sh_mtx);
-    auto it = g_vs_cache.find(key);
-    if (it != g_vs_cache.end()) return &it->second;
+    if (decl.is_fvf && decl.fvf != 0) record_ff_vs_fvf_disk(decl.fvf);
 
     bool is_rhw = (decl.fvf & 0x000E) == 0x0004;
+    std::string src = generate_ff_vs(decl, is_rhw, gl_mode);
+    uint64_t src_key = fnv1a_bytes(src.data(), src.size(), decl_hash ^ 0x46565331ull);
+
+    {
+        std::lock_guard<std::mutex> lk(g_sh_mtx);
+        auto it = g_vs_cache.find(key);
+        if (it != g_vs_cache.end()) return &it->second;
+        auto sit = g_vs_by_src.find(src_key);
+        if (sit != g_vs_by_src.end()) {
+            Nv2aCompiledVS alias{};
+            alias.key = key;
+            alias.is_screenspace = is_rhw;
+            alias.decl = decl;
+            alias.dx_vs = sit->second.dx_vs;
+            alias.dx_il = sit->second.dx_il;
+            alias.gl_vs = sit->second.gl_vs;
+            g_vs_cache[key] = std::move(alias);
+            return &g_vs_cache[key];
+        }
+    }
+
     Nv2aCompiledVS res{};
     res.key = key;
     res.is_screenspace = is_rhw;
     res.decl = decl;
 
-    if (g_gl_mode) {
-        std::string src = generate_ff_vs(decl, is_rhw, true);
+    if (gl_mode) {
         res.gl_vs = compile_gl_shader(GL_VERTEX_SHADER, src);
     }
 #ifdef _WIN32
-    else if (g_dx_dev) {
-        std::string src = generate_ff_vs(decl, is_rhw, false);
+    else if (dx_dev) {
         std::vector<uint8_t> bytecode;
         if (compile_hlsl(src, "main", "vs_5_0", "ff_vs", key, bytecode)) {
             ID3D11VertexShader* vs = nullptr;
-            if (SUCCEEDED(g_dx_dev->CreateVertexShader(bytecode.data(), bytecode.size(), nullptr, &vs))) {
+            if (SUCCEEDED(dx_dev->CreateVertexShader(bytecode.data(), bytecode.size(), nullptr, &vs))) {
                 res.dx_vs = vs;
                 res.dx_il = build_dx_input_layout(decl, bytecode.data(), bytecode.size());
             }
@@ -1337,6 +1639,29 @@ const Nv2aCompiledVS* nv2a_get_ff_vs(const Nv2aVertexDecl& decl) {
         return nullptr;
     }
 
+    std::lock_guard<std::mutex> lk(g_sh_mtx);
+    auto it = g_vs_cache.find(key);
+    if (it != g_vs_cache.end()) {
+#ifdef _WIN32
+        if (res.dx_il) static_cast<ID3D11InputLayout*>(res.dx_il)->Release();
+        if (res.dx_vs) static_cast<ID3D11VertexShader*>(res.dx_vs)->Release();
+#endif
+        if (res.gl_vs && whacked_gl().glDeleteShader) whacked_gl().glDeleteShader(res.gl_vs);
+        return &it->second;
+    }
+    auto sit = g_vs_by_src.find(src_key);
+    if (sit != g_vs_by_src.end()) {
+#ifdef _WIN32
+        if (res.dx_il) static_cast<ID3D11InputLayout*>(res.dx_il)->Release();
+        if (res.dx_vs) static_cast<ID3D11VertexShader*>(res.dx_vs)->Release();
+#endif
+        if (res.gl_vs && whacked_gl().glDeleteShader) whacked_gl().glDeleteShader(res.gl_vs);
+        res.dx_vs = sit->second.dx_vs;
+        res.dx_il = sit->second.dx_il;
+        res.gl_vs = sit->second.gl_vs;
+    } else {
+        g_vs_by_src[src_key] = OwnedVS{res.dx_vs, res.dx_il, res.gl_vs};
+    }
     g_vs_cache[key] = std::move(res);
     return &g_vs_cache[key];
 }
@@ -1347,9 +1672,40 @@ const Nv2aCompiledPS* nv2a_get_xpu_ps(const uint32_t psdef[60], uint8_t vol_mask
     uint64_t key = fnv1a_bytes(psdef, 240, 0x58505533ull);
     key = fnv1a_bytes(masks, 2, key);
 
-    std::lock_guard<std::mutex> lk(g_sh_mtx);
-    auto it = g_ps_cache.find(key);
-    if (it != g_ps_cache.end()) return &it->second;
+    bool gl_mode = false;
+#ifdef _WIN32
+    ID3D11Device* dx_dev = nullptr;
+#endif
+    {
+        std::lock_guard<std::mutex> lk(g_sh_mtx);
+        auto it = g_ps_cache.find(key);
+        if (it != g_ps_cache.end()) return &it->second;
+        gl_mode = g_gl_mode;
+#ifdef _WIN32
+        dx_dev = g_dx_dev;
+#endif
+    }
+
+    std::string src = generate_xpu_ps(psdef, gl_mode, vol_mask, cube_mask);
+    uint64_t src_key = fnv1a_bytes(src.data(), src.size(), 0x50535331ull);
+
+    {
+        std::lock_guard<std::mutex> lk(g_sh_mtx);
+        auto it = g_ps_cache.find(key);
+        if (it != g_ps_cache.end()) return &it->second;
+        auto sit = g_ps_by_src.find(src_key);
+        if (sit != g_ps_by_src.end()) {
+            Nv2aCompiledPS alias{};
+            alias.key = key;
+            alias.tex_modes = psdef[54];
+            alias.tex_is_volume_mask = vol_mask;
+            alias.tex_is_cube_mask = cube_mask;
+            alias.dx_ps = sit->second.dx_ps;
+            alias.gl_ps = sit->second.gl_ps;
+            g_ps_cache[key] = alias;
+            return &g_ps_cache[key];
+        }
+    }
 
     Nv2aCompiledPS res{};
     res.key = key;
@@ -1357,17 +1713,15 @@ const Nv2aCompiledPS* nv2a_get_xpu_ps(const uint32_t psdef[60], uint8_t vol_mask
     res.tex_is_volume_mask = vol_mask;
     res.tex_is_cube_mask = cube_mask;
 
-    if (g_gl_mode) {
-        std::string src = generate_xpu_ps(psdef, true, vol_mask, cube_mask);
+    if (gl_mode) {
         res.gl_ps = compile_gl_shader(GL_FRAGMENT_SHADER, src);
     }
 #ifdef _WIN32
-    else if (g_dx_dev) {
-        std::string src = generate_xpu_ps(psdef, false, vol_mask, cube_mask);
+    else if (dx_dev) {
         std::vector<uint8_t> bytecode;
         if (compile_hlsl(src, "main", "ps_5_0", "xpu_ps", key, bytecode)) {
             ID3D11PixelShader* ps = nullptr;
-            if (SUCCEEDED(g_dx_dev->CreatePixelShader(bytecode.data(), bytecode.size(), nullptr, &ps))) {
+            if (SUCCEEDED(dx_dev->CreatePixelShader(bytecode.data(), bytecode.size(), nullptr, &ps))) {
                 res.dx_ps = ps;
             }
         }
@@ -1377,33 +1731,83 @@ const Nv2aCompiledPS* nv2a_get_xpu_ps(const uint32_t psdef[60], uint8_t vol_mask
         return nullptr;
     }
 
+    std::lock_guard<std::mutex> lk(g_sh_mtx);
+    auto it = g_ps_cache.find(key);
+    if (it != g_ps_cache.end()) {
+#ifdef _WIN32
+        if (res.dx_ps) static_cast<ID3D11PixelShader*>(res.dx_ps)->Release();
+#endif
+        if (res.gl_ps && whacked_gl().glDeleteShader) whacked_gl().glDeleteShader(res.gl_ps);
+        return &it->second;
+    }
+    auto sit = g_ps_by_src.find(src_key);
+    if (sit != g_ps_by_src.end()) {
+#ifdef _WIN32
+        if (res.dx_ps) static_cast<ID3D11PixelShader*>(res.dx_ps)->Release();
+#endif
+        if (res.gl_ps && whacked_gl().glDeleteShader) whacked_gl().glDeleteShader(res.gl_ps);
+        res.dx_ps = sit->second.dx_ps;
+        res.gl_ps = sit->second.gl_ps;
+    } else {
+        g_ps_by_src[src_key] = OwnedPS{res.dx_ps, res.gl_ps};
+    }
     g_ps_cache[key] = res;
     return &g_ps_cache[key];
 }
 
-const Nv2aCompiledPS* nv2a_get_ff_ps(const Nv2aFFPSKey& cfg) {
-    uint64_t key = fnv1a_bytes(&cfg, sizeof(cfg), 0x46465055ull);
+const Nv2aCompiledPS* nv2a_get_ff_ps(const Nv2aFFPSKey& raw_cfg) {
+    Nv2aFFPSKey cfg = nv2a_canonicalize_ff_ps_key(raw_cfg);
+    uint64_t key = nv2a_hash_ff_ps_key(cfg);
 
-    std::lock_guard<std::mutex> lk(g_sh_mtx);
-    auto it = g_ps_cache.find(key);
-    if (it != g_ps_cache.end()) return &it->second;
+    bool gl_mode = false;
+#ifdef _WIN32
+    ID3D11Device* dx_dev = nullptr;
+#endif
+    {
+        std::lock_guard<std::mutex> lk(g_sh_mtx);
+        auto it = g_ps_cache.find(key);
+        if (it != g_ps_cache.end()) return &it->second;
+        gl_mode = g_gl_mode;
+#ifdef _WIN32
+        dx_dev = g_dx_dev;
+#endif
+    }
+
+    record_ff_ps_key_disk(key, cfg);
+    std::string src = generate_ff_ps(cfg, gl_mode);
+    uint64_t src_key = fnv1a_bytes(src.data(), src.size(), 0x50535331ull);
+
+    {
+        std::lock_guard<std::mutex> lk(g_sh_mtx);
+        auto it = g_ps_cache.find(key);
+        if (it != g_ps_cache.end()) return &it->second;
+        auto sit = g_ps_by_src.find(src_key);
+        if (sit != g_ps_by_src.end()) {
+            Nv2aCompiledPS alias{};
+            alias.key = key;
+            alias.tex_is_cube_mask = cfg.tex_is_cube_mask;
+            alias.tex_is_volume_mask = cfg.tex_is_volume_mask;
+            alias.dx_ps = sit->second.dx_ps;
+            alias.gl_ps = sit->second.gl_ps;
+            g_ps_cache[key] = alias;
+            return &g_ps_cache[key];
+        }
+    }
 
     Nv2aCompiledPS res{};
     res.key = key;
     res.tex_is_cube_mask = cfg.tex_is_cube_mask;
     res.tex_is_volume_mask = cfg.tex_is_volume_mask;
 
-    if (g_gl_mode) {
-        std::string src = generate_ff_ps(cfg, true);
+    if (gl_mode) {
         res.gl_ps = compile_gl_shader(GL_FRAGMENT_SHADER, src);
     }
 #ifdef _WIN32
-    else if (g_dx_dev) {
-        std::string src = generate_ff_ps(cfg, false);
+    else if (dx_dev) {
         std::vector<uint8_t> bytecode;
         if (compile_hlsl(src, "main", "ps_5_0", "ff_ps", key, bytecode)) {
             ID3D11PixelShader* ps = nullptr;
-            if (SUCCEEDED(g_dx_dev->CreatePixelShader(bytecode.data(), bytecode.size(), nullptr, &ps))) {
+            if (SUCCEEDED(dx_dev->CreatePixelShader(bytecode.data(), bytecode.size(), nullptr, &ps))) {
                 res.dx_ps = ps;
             }
         }
@@ -1413,6 +1817,26 @@ const Nv2aCompiledPS* nv2a_get_ff_ps(const Nv2aFFPSKey& cfg) {
         return nullptr;
     }
 
+    std::lock_guard<std::mutex> lk(g_sh_mtx);
+    auto it = g_ps_cache.find(key);
+    if (it != g_ps_cache.end()) {
+#ifdef _WIN32
+        if (res.dx_ps) static_cast<ID3D11PixelShader*>(res.dx_ps)->Release();
+#endif
+        if (res.gl_ps && whacked_gl().glDeleteShader) whacked_gl().glDeleteShader(res.gl_ps);
+        return &it->second;
+    }
+    auto sit = g_ps_by_src.find(src_key);
+    if (sit != g_ps_by_src.end()) {
+#ifdef _WIN32
+        if (res.dx_ps) static_cast<ID3D11PixelShader*>(res.dx_ps)->Release();
+#endif
+        if (res.gl_ps && whacked_gl().glDeleteShader) whacked_gl().glDeleteShader(res.gl_ps);
+        res.dx_ps = sit->second.dx_ps;
+        res.gl_ps = sit->second.gl_ps;
+    } else {
+        g_ps_by_src[src_key] = OwnedPS{res.dx_ps, res.gl_ps};
+    }
     g_ps_cache[key] = res;
     return &g_ps_cache[key];
 }

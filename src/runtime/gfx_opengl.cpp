@@ -22,6 +22,35 @@ namespace fs = std::filesystem;
 
 namespace {
 
+std::mutex g_glbin_preload_mtx;
+std::unordered_map<std::string, std::vector<uint8_t>> g_preloaded_glbin;
+std::thread g_glbin_preload_thr;
+std::atomic<bool> g_glbin_preload_stop{false};
+
+void preload_glbin_dir(const std::string& dir) {
+    std::error_code ec;
+    if (dir.empty() || !fs::exists(dir, ec)) return;
+    size_t loaded = 0;
+    for (const auto& entry : fs::directory_iterator(dir, ec)) {
+        if (g_glbin_preload_stop.load(std::memory_order_acquire)) break;
+        if (!entry.is_regular_file(ec)) continue;
+        std::string fn = entry.path().filename().string();
+        if (fn.size() < 12 || fn.rfind("glprog_", 0) != 0 || fn.substr(fn.size() - 6) != ".glbin") continue;
+        std::ifstream f(entry.path(), std::ios::binary | std::ios::ate);
+        if (!f.is_open()) continue;
+        std::streamsize sz = f.tellg();
+        if (sz <= 12 || sz > 4 * 1024 * 1024) continue;
+        f.seekg(0);
+        std::vector<uint8_t> bytes(static_cast<size_t>(sz));
+        if (f.read(reinterpret_cast<char*>(bytes.data()), sz)) {
+            std::lock_guard<std::mutex> lk(g_glbin_preload_mtx);
+            g_preloaded_glbin.emplace(std::move(fn), std::move(bytes));
+            ++loaded;
+        }
+    }
+    if (loaded > 0) std::printf("[GFX-GL] Preloaded %zu GLSL program binaries into memory.\n", loaded);
+}
+
 SDL_Window* g_sdl_win = nullptr;
 SDL_GLContext g_gl_ctx = nullptr;
 RendererSettings g_cfg{};
@@ -380,14 +409,27 @@ static std::string gl_prog_cache_path(uint64_t key) {
 static bool load_gl_prog_binary(GLuint prog, const std::string& path) {
     auto& gl = whacked_gl();
     if (!gl.has_prog_binary || path.empty()) return false;
-    std::ifstream f(path, std::ios::binary | std::ios::ate);
-    if (!f.is_open()) return false;
-    std::streamsize sz = f.tellg();
-    if (sz <= 12) return false;
-    f.seekg(0);
-    std::vector<uint8_t> buf(static_cast<size_t>(sz));
-    if (!f.read(reinterpret_cast<char*>(buf.data()), sz)) return false;
-    if (std::memcmp(buf.data(), "WGL1", 4) != 0) return false;
+    std::vector<uint8_t> buf;
+    std::string fname = fs::path(path).filename().string();
+    bool found = false;
+    {
+        std::lock_guard<std::mutex> lk(g_glbin_preload_mtx);
+        auto it = g_preloaded_glbin.find(fname);
+        if (it != g_preloaded_glbin.end()) {
+            buf = it->second;
+            found = !buf.empty();
+        }
+    }
+    if (!found) {
+        std::ifstream f(path, std::ios::binary | std::ios::ate);
+        if (!f.is_open()) return false;
+        std::streamsize sz = f.tellg();
+        if (sz <= 12) return false;
+        f.seekg(0);
+        buf.resize(static_cast<size_t>(sz));
+        if (!f.read(reinterpret_cast<char*>(buf.data()), sz)) return false;
+    }
+    if (buf.size() <= 12 || std::memcmp(buf.data(), "WGL1", 4) != 0) return false;
     uint32_t fmt = 0;
     std::memcpy(&fmt, buf.data() + 4, 4);
     gl.glProgramBinary(prog, static_cast<GLenum>(fmt), buf.data() + 8, static_cast<GLsizei>(buf.size() - 8));
@@ -592,6 +634,11 @@ bool gl_init(void* sdl_win, const RendererSettings& settings) {
         }
     }
     create_targets(g_cfg.width, g_cfg.height);
+    if (!g_cfg.cache_dir.empty()) {
+        g_glbin_preload_stop.store(false, std::memory_order_release);
+        std::string cdir = g_cfg.cache_dir;
+        g_glbin_preload_thr = std::thread([cdir]() { preload_glbin_dir(cdir); });
+    }
     nv2a_shaders_init(nullptr, true, g_cfg.cache_dir);
     init_quad_and_white();
 
@@ -628,6 +675,12 @@ void gl_release_context() {
 }
 
 void gl_shutdown() {
+    g_glbin_preload_stop.store(true, std::memory_order_release);
+    if (g_glbin_preload_thr.joinable()) g_glbin_preload_thr.join();
+    {
+        std::lock_guard<std::mutex> lk(g_glbin_preload_mtx);
+        g_preloaded_glbin.clear();
+    }
     ensure_gl_current();
     drain_retired_gl_resources();
     ui_shutdown();

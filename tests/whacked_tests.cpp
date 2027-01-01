@@ -2,6 +2,7 @@
 #include "runtime/cpu_context.h"
 #include "runtime/hle_common.h"
 #include "runtime/net_lobby.h"
+#include "runtime/nv2a_shaders.h"
 #include "runtime/tex_decode.h"
 #include "runtime/xbox_mem.h"
 #include "runtime/xiso_vfs.h"
@@ -644,6 +645,52 @@ void test_tex_decode_and_dxt5_alpha() {
     CHECK(vol_ok, "NV2A 3D DXT3 volume unpacks 4-slice-interleaved blocks to slice-major order");
 }
 
+void test_nv2a_ff_ps_key_canonicalization() {
+    Nv2aFFPSKey a{};
+    a.stage_color_op[0] = 4u; // MODULATE
+    a.stage_color_arg1[0] = 2u; // TEXTURE
+    a.stage_color_arg2[0] = 0u; // DIFFUSE
+    a.stage_alpha_op[0] = 2u; // SELECTARG1
+    a.stage_alpha_arg1[0] = 2u;
+    a.stage_alpha_arg2[0] = 0u;
+    a.stage_color_op[1] = 1u; // DISABLE
+    a.tex_bound_mask = 0x01u;
+    a.alpha_test_enable = 0u;
+    a.alpha_func = 0u;
+    a.fog_enable = 1u;
+    a.lighting_enable = 0u;
+    a.has_diffuse = 0u;
+    a.has_specular = 0u;
+
+    // Pollute every field that generate_ff_ps ignores or stops before reading.
+    Nv2aFFPSKey b = a;
+    b.lighting_enable = 1u;
+    b.has_diffuse = 1u;
+    b.alpha_func = 5u; // ignored when alpha_test_enable == 0
+    b.stage_color_arg1[0] |= 0xFF00u; // unmasked high bits
+    b.stage_alpha_arg2[0] = 0x3Fu; // ignored for SELECTARG1
+    b.stage_color_op[2] = 7u; // ignored after DISABLE at stage 1
+    b.stage_color_arg1[2] = 2u;
+    b.stage_alpha_op[1] = 4u; // ignored when color_op[1] <= 1
+    b.tex_bound_mask = 0x0Fu; // stages 1..3 never sampled
+    b.tex_is_cube_mask = 0x0Eu;
+    b.tex_is_volume_mask = 0x0Cu;
+
+    CHECK(nv2a_hash_ff_ps_key(a) == nv2a_hash_ff_ps_key(b),
+          "canonicalized FF PS key ignores unused stages, args, flags, and masks");
+
+    // Distinct active state MUST hash differently.
+    Nv2aFFPSKey c = a;
+    c.fog_enable = 0u;
+    CHECK(nv2a_hash_ff_ps_key(a) != nv2a_hash_ff_ps_key(c),
+          "canonicalized FF PS key distinguishes active fog state");
+
+    Nv2aFFPSKey d = a;
+    d.tex_is_volume_mask = 0x01u;
+    CHECK(nv2a_hash_ff_ps_key(a) != nv2a_hash_ff_ps_key(d),
+          "canonicalized FF PS key distinguishes active volume texture");
+}
+
 } // namespace
 
 int main() {
@@ -661,6 +708,7 @@ int main() {
     test_net_room_code_crc8();
     test_rl_achievements_rules();
     test_tex_decode_and_dxt5_alpha();
+    test_nv2a_ff_ps_key_canonicalization();
 
     audio_shutdown();
     std::printf("\nTotal failures: %d\n", g_failures);
