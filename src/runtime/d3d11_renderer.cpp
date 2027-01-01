@@ -3,7 +3,7 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <d3d11.h>
-#include <dxgi.h>
+#include <dxgi1_5.h>
 #include <d3dcompiler.h>
 #include "d3d11_renderer.h"
 #include <filesystem>
@@ -35,6 +35,15 @@ std::thread::id g_dx_owner_tid{};
 ID3D11Device*           g_dev = nullptr;
 ID3D11DeviceContext*    g_ctx = nullptr;
 IDXGISwapChain*         g_sc = nullptr;
+HANDLE                  g_frame_latency_waitable = nullptr;
+UINT                    g_swapchain_flags = 0;
+bool                    g_flip_model = false;
+bool                    g_allow_tearing = false;
+int                     g_last_pres_mode_key = -1;
+int                     g_last_pres_disp_hz = 0;
+UINT                    g_pres_sync_interval = 1;
+UINT                    g_pres_flags = 0;
+bool                    g_pres_use_pacer = true;
 ID3D11RenderTargetView* g_back_rtv = nullptr;
 
 ID3D11Texture2D*        g_msaa_color = nullptr;
@@ -584,6 +593,47 @@ void save_backbuffer_png(const std::string& path) {
 
 } // namespace
 
+static void update_presentation_mode(bool force_log = false) {
+    if (!g_sdl_win) return;
+    int disp_idx = SDL_GetWindowDisplayIndex(g_sdl_win);
+    SDL_DisplayMode mode{};
+    int disp_hz = (SDL_GetCurrentDisplayMode(disp_idx, &mode) == 0) ? mode.refresh_rate : 0;
+    int cap = g_cfg.fps_cap;
+    int key = (g_cfg.vsync ? 1 : 0) | ((cap & 0x3FF) << 1) | ((disp_hz & 0x3FF) << 11) | ((disp_idx & 0xF) << 21);
+    if (!force_log && key == g_last_pres_mode_key) return;
+    g_last_pres_mode_key = key;
+    g_last_pres_disp_hz = disp_hz;
+
+    const char* desc = "";
+    if (g_cfg.vsync) {
+        if (cap > 0 && disp_hz > 0 && (disp_hz % cap == 0) && (disp_hz / cap) >= 1 && (disp_hz / cap) <= 4) {
+            g_pres_sync_interval = static_cast<UINT>(disp_hz / cap);
+            g_pres_flags = 0;
+            g_pres_use_pacer = false;
+            desc = "VSync exact-multiple hardware lock";
+        } else if (g_flip_model) {
+            g_pres_sync_interval = 0;
+            g_pres_flags = 0;
+            g_pres_use_pacer = (cap > 0);
+            desc = "VSync flip-discard mailbox (tear-free, paced)";
+        } else {
+            g_pres_sync_interval = 1;
+            g_pres_flags = 0;
+            g_pres_use_pacer = (cap > 0);
+            desc = "VSync legacy discard";
+        }
+    } else {
+        g_pres_sync_interval = 0;
+        g_pres_flags = (g_allow_tearing && g_flip_model) ? DXGI_PRESENT_ALLOW_TEARING : 0;
+        g_pres_use_pacer = (cap > 0);
+        desc = (g_pres_flags & DXGI_PRESENT_ALLOW_TEARING)
+             ? "VSync OFF + ALLOW_TEARING (VRR-ready)"
+             : "VSync OFF (immediate)";
+    }
+    hle_log_note("[GFX] Presentation mode: %s (disp=%d %d Hz, cap=%d, sync=%u, flags=0x%X, pacer=%d)",
+                 desc, disp_idx, disp_hz, cap, g_pres_sync_interval, g_pres_flags, g_pres_use_pacer ? 1 : 0);
+}
+
 bool d3d11_init(void* sdl_win, const RendererSettings& settings) {
     g_sdl_win = static_cast<SDL_Window*>(sdl_win);
     SDL_SysWMinfo wmi{};
@@ -610,6 +660,7 @@ bool d3d11_init(void* sdl_win, const RendererSettings& settings) {
     D3D_FEATURE_LEVEL fl_out = D3D_FEATURE_LEVEL_11_0;
     UINT flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT;
     decltype(&D3D11CreateDeviceAndSwapChain) create_device = nullptr;
+    decltype(&CreateDXGIFactory1) create_factory = nullptr;
     IDXGIAdapter* vk_adapter = nullptr;
     D3D_DRIVER_TYPE driver_type = D3D_DRIVER_TYPE_HARDWARE;
     if (settings.backend == GfxBackendKind::Vulkan) {
@@ -618,7 +669,7 @@ bool d3d11_init(void* sdl_win, const RendererSettings& settings) {
         auto dir = std::filesystem::path(executable).parent_path() / L"dxvk";
         HMODULE dxgi = LoadLibraryExW((dir / L"dxgi.dll").c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
         if (!dxgi) return false;
-        auto create_factory = reinterpret_cast<decltype(&CreateDXGIFactory1)>(GetProcAddress(dxgi, "CreateDXGIFactory1"));
+        create_factory = reinterpret_cast<decltype(&CreateDXGIFactory1)>(GetProcAddress(dxgi, "CreateDXGIFactory1"));
         IDXGIFactory1* factory = nullptr;
         if (!create_factory || FAILED(create_factory(IID_PPV_ARGS(&factory)))) return false;
         HRESULT enumerated = factory->EnumAdapters(0, &vk_adapter);
@@ -628,6 +679,8 @@ bool d3d11_init(void* sdl_win, const RendererSettings& settings) {
         HMODULE module = LoadLibraryExW((dir / L"d3d11.dll").c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
         if (module) create_device = reinterpret_cast<decltype(create_device)>(GetProcAddress(module, "D3D11CreateDeviceAndSwapChain"));
     } else {
+        HMODULE dxgi = LoadLibraryExW(L"dxgi.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+        if (dxgi) create_factory = reinterpret_cast<decltype(&CreateDXGIFactory1)>(GetProcAddress(dxgi, "CreateDXGIFactory1"));
         HMODULE module = LoadLibraryExW(L"d3d11.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
         if (module) create_device = reinterpret_cast<decltype(create_device)>(GetProcAddress(module, "D3D11CreateDeviceAndSwapChain"));
     }
@@ -635,22 +688,56 @@ bool d3d11_init(void* sdl_win, const RendererSettings& settings) {
         if (vk_adapter) vk_adapter->Release();
         return false;
     }
+
+    g_allow_tearing = false;
+    if (create_factory) {
+        IDXGIFactory5* f5 = nullptr;
+        if (SUCCEEDED(create_factory(IID_PPV_ARGS(&f5)))) {
+            BOOL allow = FALSE;
+            if (SUCCEEDED(f5->CheckFeatureSupport(DXGI_FEATURE_PRESENT_ALLOW_TEARING, &allow, sizeof(allow)))) {
+                g_allow_tearing = (allow == TRUE);
+            }
+            f5->Release();
+        }
+    }
+
+    sd.Flags = DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT |
+               (g_allow_tearing ? DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING : 0u);
     HRESULT hr = create_device(vk_adapter, driver_type, nullptr, flags,
-                                               fls, 2, D3D11_SDK_VERSION, &sd, &g_sc, &g_dev, &fl_out, &g_ctx);
+                               fls, 2, D3D11_SDK_VERSION, &sd, &g_sc, &g_dev, &fl_out, &g_ctx);
     if (FAILED(hr)) {
+        sd.Flags = 0;
+        sd.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
+        hr = create_device(vk_adapter, driver_type, nullptr, flags,
+                           fls, 2, D3D11_SDK_VERSION, &sd, &g_sc, &g_dev, &fl_out, &g_ctx);
+    }
+    if (FAILED(hr)) {
+        sd.Flags = 0;
         sd.SwapEffect = DXGI_SWAP_EFFECT_DISCARD;
         hr = create_device(vk_adapter, driver_type, nullptr, flags,
-                                           fls, 2, D3D11_SDK_VERSION, &sd, &g_sc, &g_dev, &fl_out, &g_ctx);
+                           fls, 2, D3D11_SDK_VERSION, &sd, &g_sc, &g_dev, &fl_out, &g_ctx);
     }
     if (vk_adapter) vk_adapter->Release();
     const bool use_warp = FAILED(hr);
     if (use_warp && settings.backend == GfxBackendKind::Vulkan) return false;
     if (use_warp) {
+        sd.Flags = 0;
+        sd.SwapEffect = DXGI_SWAP_EFFECT_DISCARD;
         hle_log_note("[GFX] D3D11 hardware initialization failed (0x%08lX), trying WARP", static_cast<unsigned long>(hr));
         hr = create_device(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, flags,
-                                           fls, 2, D3D11_SDK_VERSION, &sd, &g_sc, &g_dev, &fl_out, &g_ctx);
+                           fls, 2, D3D11_SDK_VERSION, &sd, &g_sc, &g_dev, &fl_out, &g_ctx);
         if (FAILED(hr)) return false;
         std::printf("[GFX] D3D11 WARP fallback active.\n");
+    }
+    g_flip_model = (sd.SwapEffect == DXGI_SWAP_EFFECT_FLIP_DISCARD);
+    g_swapchain_flags = sd.Flags;
+    if (g_swapchain_flags & DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT) {
+        IDXGISwapChain2* sc2 = nullptr;
+        if (SUCCEEDED(g_sc->QueryInterface(IID_PPV_ARGS(&sc2)))) {
+            sc2->SetMaximumFrameLatency(1);
+            g_frame_latency_waitable = sc2->GetFrameLatencyWaitableObject();
+            sc2->Release();
+        }
     }
     DXGI_ADAPTER_DESC adapter_desc{};
     IDXGIDevice* dxgi_device = nullptr;
@@ -663,9 +750,13 @@ bool d3d11_init(void* sdl_win, const RendererSettings& settings) {
     SDL_DisplayMode mode{};
     int disp_idx = SDL_GetWindowDisplayIndex(g_sdl_win);
     SDL_GetCurrentDisplayMode(disp_idx, &mode);
-    hle_log_note("[GFX] D3D11 driver: %s, %s, display %d (%d Hz)", settings.backend == GfxBackendKind::Vulkan ? "Vulkan (DXVK)" : (use_warp ? "WARP (software)" : "hardware"),
-                 sd.SwapEffect == DXGI_SWAP_EFFECT_FLIP_DISCARD ? "flip discard" : "legacy discard",
+    hle_log_note("[GFX] D3D11 driver: %s, %s, waitable=%d, tearing=%d, display %d (%d Hz)",
+                 settings.backend == GfxBackendKind::Vulkan ? "Vulkan (DXVK)" : (use_warp ? "WARP (software)" : "hardware"),
+                 g_flip_model ? "flip discard" : "legacy discard",
+                 g_frame_latency_waitable ? 1 : 0,
+                 g_allow_tearing ? 1 : 0,
                  disp_idx, mode.refresh_rate);
+    update_presentation_mode(true);
     if (SUCCEEDED(g_dev->QueryInterface(IID_PPV_ARGS(&dxgi_device)))) {
         if (SUCCEEDED(dxgi_device->GetAdapter(&adapter))) {
             if (SUCCEEDED(adapter->GetDesc(&adapter_desc))) {
@@ -737,6 +828,10 @@ void d3d11_shutdown() {
     if (g_cb_ps_nv2a) { g_cb_ps_nv2a->Release(); g_cb_ps_nv2a = nullptr; }
     if (g_cb_ff_ps) { g_cb_ff_ps->Release(); g_cb_ff_ps = nullptr; }
     release_targets();
+    if (g_frame_latency_waitable) { CloseHandle(g_frame_latency_waitable); g_frame_latency_waitable = nullptr; }
+    g_swapchain_flags = 0;
+    g_flip_model = false;
+    g_last_pres_mode_key = -1;
     if (g_ctx) { g_ctx->Release(); g_ctx = nullptr; }
     if (g_sc) { g_sc->Release(); g_sc = nullptr; }
     if (g_dev) { g_dev->Release(); g_dev = nullptr; }
@@ -748,7 +843,7 @@ static void apply_pending_dx_resize() {
     if (pw > 0 && ph > 0 && g_sc) {
         g_ctx->OMSetRenderTargets(0, nullptr, nullptr);
         release_targets();
-        g_sc->ResizeBuffers(2, static_cast<UINT>(pw), static_cast<UINT>(ph), DXGI_FORMAT_B8G8R8A8_UNORM, 0);
+        g_sc->ResizeBuffers(2, static_cast<UINT>(pw), static_cast<UINT>(ph), DXGI_FORMAT_B8G8R8A8_UNORM, g_swapchain_flags);
         create_targets(pw, ph);
     }
 }
@@ -762,7 +857,7 @@ void d3d11_resize(int width, int height) {
     }
     g_ctx->OMSetRenderTargets(0, nullptr, nullptr);
     release_targets();
-    g_sc->ResizeBuffers(2, static_cast<UINT>(width), static_cast<UINT>(height), DXGI_FORMAT_B8G8R8A8_UNORM, 0);
+    g_sc->ResizeBuffers(2, static_cast<UINT>(width), static_cast<UINT>(height), DXGI_FORMAT_B8G8R8A8_UNORM, g_swapchain_flags);
     create_targets(width, height);
 }
 
@@ -1251,8 +1346,12 @@ void d3d11_present() {
     if (!g_sc || !g_ctx) return;
     g_dx_owner_tid = std::this_thread::get_id();
     perf_frame_present_begin();
+    if (g_frame_latency_waitable) {
+        WaitForSingleObjectEx(g_frame_latency_waitable, 100, FALSE);
+    }
     drain_retired_dx_resources();
     apply_pending_dx_resize();
+    update_presentation_mode(false);
 
     ++g_frame_count;
     ++g_fps_frames;
@@ -1343,7 +1442,12 @@ void d3d11_present() {
                     g_frame_count, g_clear_calls, g_draw_calls, g_draw_skipped_shader, g_draw_skipped_vert);
     }
 
-    g_sc->Present(g_cfg.vsync ? 1 : 0, 0);
+    HRESULT phr = g_sc->Present(g_pres_sync_interval, g_pres_flags);
+    if (phr == DXGI_ERROR_INVALID_CALL && g_pres_flags != 0) {
+        g_pres_flags = 0;
+        g_allow_tearing = false;
+        g_sc->Present(g_pres_sync_interval, 0);
+    }
     g_draw_calls = 0;
     g_clear_calls = 0;
     g_draw_skipped_shader = 0;
@@ -1351,7 +1455,7 @@ void d3d11_present() {
     g_frame_has_fullwidth_draw = false;
     g_frame_max_ss_scale_x = 0.0f;
 
-    gfx_pace_frame(g_cfg.fps_cap);
+    if (g_pres_use_pacer) gfx_pace_frame(g_cfg.fps_cap);
     perf_frame_present_end(g_cfg.fps_cap, !launcher_active);
 }
 

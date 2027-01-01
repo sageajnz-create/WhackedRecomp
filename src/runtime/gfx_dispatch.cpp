@@ -4,6 +4,11 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include "d3d11_renderer.h"
+#ifndef CREATE_WAITABLE_TIMER_HIGH_RESOLUTION
+#define CREATE_WAITABLE_TIMER_HIGH_RESOLUTION 0x00000002
+#endif
+#else
+#include <time.h>
 #endif
 
 #define STB_IMAGE_WRITE_IMPLEMENTATION
@@ -46,6 +51,20 @@ std::atomic<bool> g_shutting_down{false};
 std::atomic<int>  g_gfx_busy{0};
 
 #ifdef _WIN32
+HANDLE g_pace_timer = nullptr;
+bool g_pace_timer_tried = false;
+
+HANDLE get_pace_timer() {
+    if (!g_pace_timer_tried) {
+        g_pace_timer_tried = true;
+        g_pace_timer = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
+        if (!g_pace_timer) {
+            g_pace_timer = CreateWaitableTimerW(nullptr, TRUE, nullptr);
+        }
+    }
+    return g_pace_timer;
+}
+
 using TimePeriodFn = UINT(WINAPI*)(UINT);
 void set_win32_timer_period_1ms(bool enable) {
     static HMODULE g_winmm = LoadLibraryW(L"winmm.dll");
@@ -92,6 +111,8 @@ void gfx_shutdown() {
 #ifdef _WIN32
     if (!g_active_is_gl) d3d11_shutdown();
     else gl_shutdown();
+    if (g_pace_timer) { CloseHandle(g_pace_timer); g_pace_timer = nullptr; }
+    g_pace_timer_tried = false;
     set_win32_timer_period_1ms(false);
 #else
     gl_shutdown();
@@ -261,25 +282,63 @@ GfxTransformParams gfx_compute_transform_params(const DrawStateSnapshot& st, flo
 
 void gfx_pace_frame(int fps_cap) {
     using clock = std::chrono::steady_clock;
-    static clock::time_point s_last_release{};
+    static clock::time_point s_deadline{};
+    static int s_last_cap = 0;
     if (fps_cap <= 0) {
-        s_last_release = clock::time_point{};
+        s_deadline = clock::time_point{};
+        s_last_cap = 0;
         return;
     }
 
     auto period = std::chrono::nanoseconds(1000000000LL / std::max(1, fps_cap));
     auto now = clock::now();
-    const auto deadline = s_last_release == clock::time_point{} ? now : s_last_release + period;
-    while (now < deadline) {
-        auto rem_us = std::chrono::duration_cast<std::chrono::microseconds>(deadline - now).count();
-        if (rem_us > 2000) {
-            std::this_thread::sleep_for(std::chrono::milliseconds((rem_us - 1500) / 1000));
+    if (s_deadline == clock::time_point{} || s_last_cap != fps_cap || now > s_deadline + period) {
+        s_deadline = now + period;
+        s_last_cap = fps_cap;
+    } else {
+        s_deadline += period;
+    }
+
+    const auto spin_margin = std::chrono::microseconds(400);
+#ifdef _WIN32
+    HANDLE timer = get_pace_timer();
+    while (now < s_deadline) {
+        auto rem_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(s_deadline - now).count();
+        if (timer && rem_ns > 500000LL) {
+            LARGE_INTEGER due{};
+            due.QuadPart = -((rem_ns - 400000LL) / 100LL); // relative 100ns units
+            if (due.QuadPart < 0) {
+                SetWaitableTimer(timer, &due, 0, nullptr, nullptr, FALSE);
+                WaitForSingleObject(timer, 20);
+            }
+        } else if (now + spin_margin < s_deadline) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
         } else {
-            std::this_thread::yield();
+            SwitchToThread();
         }
         now = clock::now();
     }
-    s_last_release = now;
+#else
+    struct timespec ts_now{};
+    clock_gettime(CLOCK_MONOTONIC, &ts_now);
+    auto rem_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(s_deadline - now).count();
+    if (rem_ns > 400000LL) {
+        int64_t sleep_ns = rem_ns - 400000LL;
+        struct timespec target = ts_now;
+        target.tv_sec += sleep_ns / 1000000000LL;
+        target.tv_nsec += sleep_ns % 1000000000LL;
+        if (target.tv_nsec >= 1000000000LL) {
+            target.tv_sec += 1;
+            target.tv_nsec -= 1000000000LL;
+        }
+        clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &target, nullptr);
+    }
+    now = clock::now();
+    while (now < s_deadline) {
+        std::this_thread::yield();
+        now = clock::now();
+    }
+#endif
 }
 
 bool gfx_save_png_rgba(const std::string& path, int w, int h, const uint8_t* rgba, int stride_bytes) {

@@ -82,7 +82,11 @@ bool app_config_load(const std::string& userdata_root) {
         else if (k == "aniso_16x") g_cfg.aniso_16x = parse_bool(v);
         else if (k == "bloom_sharpen") g_cfg.bloom_sharpen = parse_bool(v);
         else if (k == "vsync") g_cfg.vsync = parse_bool(v);
-        else if (k == "fps_cap") g_cfg.fps_cap = std::clamp(std::atoi(v.c_str()), 0, 240);
+        else if (k == "fps_cap") {
+            int raw = std::atoi(v.c_str());
+            // Whacked! gameplay simulation is frame-locked to 60 Hz; migrate legacy 0/>60 to 60.
+            g_cfg.fps_cap = (raw > 0 && raw <= 35) ? 30 : 60;
+        }
         else if (k == "show_fps") g_cfg.show_fps = parse_bool(v);
         else if (k == "master_volume") g_cfg.master_volume = std::clamp(std::strtof(v.c_str(), nullptr), 0.0f, 1.0f);
         else if (k == "sfx_volume") g_cfg.sfx_volume = std::clamp(std::strtof(v.c_str(), nullptr), 0.0f, 1.0f);

@@ -494,9 +494,14 @@ void render_graphics_tab() {
 
     if (ImGui::Checkbox("Vertical Sync (VSync)", &cfg.vsync)) push_gfx_settings_to_renderer(false);
     ImGui::SetNextItemWidth(dp(260.0f));
-    const char* cap_label = (cfg.fps_cap <= 0) ? "Uncapped" : "%d FPS";
-    if (ImGui::SliderInt("Frame Rate Cap", &cfg.fps_cap, 0, 240, cap_label)) {
+    const char* cap_items[] = {"60 FPS (Original)", "30 FPS (Battery / Low-End)"};
+    int cap_idx = (cfg.fps_cap > 0 && cfg.fps_cap <= 35) ? 1 : 0;
+    if (ImGui::Combo("Frame Rate Limit", &cap_idx, cap_items, 2)) {
+        cfg.fps_cap = (cap_idx == 1) ? 30 : 60;
         push_gfx_settings_to_renderer(false);
+    }
+    if (ImGui::IsItemHovered()) {
+        ImGui::SetTooltip("Whacked! gameplay logic is frame-locked to 60 Hz.");
     }
 }
 

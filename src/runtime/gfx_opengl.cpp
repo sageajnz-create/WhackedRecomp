@@ -595,6 +595,18 @@ void set_vertex_attrib_from_decl(const Nv2aVertexDecl::Element& e, uint32_t stri
 
 } // namespace
 
+static int g_last_gl_vsync = -1;
+static void apply_gl_swap_interval(bool vsync) {
+    int want = vsync ? 1 : 0;
+    if (g_last_gl_vsync == want) return;
+    g_last_gl_vsync = want;
+    if (vsync) {
+        if (SDL_GL_SetSwapInterval(-1) != 0) SDL_GL_SetSwapInterval(1);
+    } else {
+        SDL_GL_SetSwapInterval(0);
+    }
+}
+
 bool gl_init(void* sdl_win, const RendererSettings& settings) {
     g_sdl_win = static_cast<SDL_Window*>(sdl_win);
     g_cfg = settings;
@@ -605,7 +617,8 @@ bool gl_init(void* sdl_win, const RendererSettings& settings) {
         return false;
     }
     SDL_GL_MakeCurrent(g_sdl_win, g_gl_ctx);
-    SDL_GL_SetSwapInterval(g_cfg.vsync ? 1 : 0);
+    g_last_gl_vsync = -1;
+    apply_gl_swap_interval(g_cfg.vsync);
 
     if (!whacked_gl_load()) {
         std::fprintf(stderr, "[GFX-GL] Failed to load required OpenGL 3.3 Core functions.\n");
@@ -1233,6 +1246,7 @@ void gl_present() {
     if (!g_sdl_win || !g_gl_ctx) return;
     ensure_gl_current();
     perf_frame_present_begin();
+    apply_gl_swap_interval(g_cfg.vsync);
     drain_retired_gl_resources();
     int pw = g_pending_resize_w.exchange(0);
     int ph = g_pending_resize_h.exchange(0);

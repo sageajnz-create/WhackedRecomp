@@ -165,7 +165,11 @@ void test_app_config_roundtrip() {
     cfg = AppConfig{};
     CHECK(app_config_load(tmp.string()), "app_config_load parses INI");
     CHECK(cfg.renderer == "opengl" && cfg.width == 1920 && cfg.height == 800, "graphics resolution & renderer roundtrip");
-    CHECK(cfg.unstretched_hud && cfg.fps_cap == 240, "unstretched_hud & 240 fps cap roundtrip");
+    CHECK(cfg.unstretched_hud && cfg.fps_cap == 60, "unstretched_hud & legacy 240 fps cap migrates to 60");
+    cfg.fps_cap = 30;
+    CHECK(app_config_save(tmp.string()), "app_config_save writes 30 fps cap");
+    cfg = AppConfig{};
+    CHECK(app_config_load(tmp.string()) && cfg.fps_cap == 30, "30 fps cap roundtrips");
     CHECK(std::fabs(cfg.sfx_volume - 0.75f) < 0.01f && std::fabs(cfg.music_volume - 0.55f) < 0.01f && cfg.muted,
           "audio volumes & mute roundtrip");
     CHECK(cfg.invert_cam_y && std::fabs(cfg.cam_sensitivity - 1.75f) < 0.01f && cfg.pad_preset == 1,
