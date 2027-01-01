@@ -44,8 +44,9 @@ Release packages bundle LGPL FFmpeg (`bin/ffmpeg.exe` on Windows, `usr/bin/ffmpe
 
 ## Features
 
-- **Cross-Platform Graphics Backends**: Hardware **Direct3D 11** (Windows default) and **OpenGL 3.3 Core** (Linux default & optional `--renderer opengl` on Windows) with **4x MSAA**, **16x Anisotropic Filtering**, custom **NV2A shader translation** (HLSL 5.0 + GLSL 330 Core), and **DXBC / GLSL program binary disk caching**.
+- **Cross-Platform Graphics Backends**: Hardware **Direct3D 11** (Windows default), **Vulkan** (DXVK on Windows / Mesa Zink on Linux), and **OpenGL 3.3 Core** with **Off/2x/4x/8x MSAA**, **16x Anisotropic Filtering**, **50%–200% Internal Render Scale**, **Low/Medium/High/Ultra Quality Presets** (with automatic low-VRAM/software adapter detection), custom **NV2A shader translation** (canonicalized FF keys, content-hash shader sharing, background disk-cache preload, and FF warmup), and **waitable flip-discard / high-resolution deadline frame pacing**.
 - **Widescreen, Ultrawide & HD Enhancements**: True **16:9 / 21:9 Hor+ widescreen**, optional **720p native Xbox mode flag**, optional **unstretched 4:3 HUD**, and a post-processing **FidelityFX-style CAS Sharpen & 8-tap Bloom** pass.
+- **Frame-Time Telemetry HUD**: Performance HUD displays FPS, frame time (`ms`), 1% low FPS, and a live frame-time sparkline graph. Gameplay is capped cleanly to **60 FPS (Original)** or **30 FPS (Battery / Low-End)** because *Whacked!* simulation timing is frame-locked to 60 Hz.
 - **Menu & Video Upscaling** uses bicubic texture filtering to smooth enlarged menu art, HUD elements, and Bink video frames on both renderers.
 - **High-DPI Launcher & In-Game Overlay**: Built-in **Dear ImGui** startup launcher with bundled Xbox-themed artwork and **`F1` / Xbox Guide / `L3+R3`** in-game pause/settings overlay featuring full gamepad navigation, diagnostics/cache tools, and `F12` PNG screenshots.
 - **RecompAchievements Ready**: Integrated `rl-achievements` (`rcheevos`) runtime supporting RetroAchievements memory rules, save-load protection, and live Rich Presence when launched via [RecompLauncher](https://recomplauncher.com).
@@ -120,9 +121,11 @@ Output executable: `build_linux/WhackedRecomp`.
 ## Command-Line Options
 
 ```
-WhackedRecomp [--game <iso-or-folder>] [--data <dir>] [--renderer auto|d3d11|opengl]
-              [--width <px> --height <px>] [--widescreen 0|1] [--fullscreen 0|1]
-              [--host <port> | --join <WHK-code-or-ip:port>]
+WhackedRecomp [--game <iso-or-folder>] [--data <dir>] [--renderer auto|d3d11|opengl|vulkan]
+              [--width <px> --height <px>] [--render-scale <50..200>] [--msaa <0|1|2|4|8>]
+              [--widescreen 0|1] [--fullscreen 0|1] [--display <idx>]
+              [--vsync 0|1] [--fps-cap <30|60>] [--mute] [--volume <0..1>]
+              [--perf-log <csv>] [--host <port> | --join <WHK-code-or-ip:port>]
               [--verify-iso <path>] [--no-launcher] [--launcher] [--help] [--version]
 ```
 
