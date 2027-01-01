@@ -88,13 +88,13 @@ void drain_retired_dx_resources() {
         if (t->dx_dsv) { static_cast<ID3D11DepthStencilView*>(t->dx_dsv)->Release(); t->dx_dsv = nullptr; }
         if (t->dx_rtv) { static_cast<ID3D11RenderTargetView*>(t->dx_rtv)->Release(); t->dx_rtv = nullptr; }
         if (t->dx_srv) { static_cast<ID3D11ShaderResourceView*>(t->dx_srv)->Release(); t->dx_srv = nullptr; }
-        if (t->dx_tex) { static_cast<ID3D11Texture2D*>(t->dx_tex)->Release(); t->dx_tex = nullptr; }
+        if (t->dx_tex) { static_cast<ID3D11Resource*>(t->dx_tex)->Release(); t->dx_tex = nullptr; }
         delete t;
     }
 }
 
 ID3D11Buffer* g_cb_vs_nv2a = nullptr; // 192 * 16 bytes
-ID3D11Buffer* g_cb_vs_scr  = nullptr; // 32 bytes
+ID3D11Buffer* g_cb_vs_scr  = nullptr; // 48 bytes
 ID3D11Buffer* g_cb_ff_vs   = nullptr; // 640 bytes
 ID3D11Buffer* g_cb_ps_nv2a = nullptr; // 352 bytes
 ID3D11Buffer* g_cb_ff_ps   = nullptr; // 112 bytes
@@ -107,6 +107,7 @@ ID3D11ShaderResourceView* g_bink_srv = nullptr;
 int g_bink_w = 0, g_bink_h = 0;
 
 ID3D11ShaderResourceView* g_white_srv = nullptr;
+ID3D11ShaderResourceView* g_white_srv_3d = nullptr;
 ID3D11Buffer*             g_quad_vb   = nullptr;
 ID3D11InputLayout*        g_quad_il   = nullptr;
 
@@ -125,6 +126,9 @@ int g_last_draw_calls = 0;
 int g_clear_calls = 0;
 int g_draw_skipped_shader = 0;
 int g_draw_skipped_vert = 0;
+bool g_frame_has_fullwidth_draw = false;
+float g_frame_max_ss_scale_x = 0.0f;
+float g_last_present_crop_sx = 1.0f;
 double g_fps = 60.0;
 auto g_fps_t0 = std::chrono::steady_clock::now();
 int g_fps_frames = 0;
@@ -334,17 +338,18 @@ ID3D11RasterizerState* get_rs_state(uint32_t cull, uint32_t fill, bool poly_offs
     return s;
 }
 
-ID3D11SamplerState* get_sampler(uint32_t au, uint32_t av, uint32_t minf, uint32_t magf, bool upscale = false) {
+ID3D11SamplerState* get_sampler(uint32_t au, uint32_t av, uint32_t aw, uint32_t minf, uint32_t magf, bool upscale = false) {
     const bool aniso = g_cfg.aniso_16x && !upscale;
-    uint64_t k = uint64_t(au) | (uint64_t(av) << 4) | (uint64_t(minf) << 8) | (uint64_t(magf) << 12) |
-                 (aniso ? 0x10000ull : 0ull) | (upscale ? 0x20000ull : 0ull);
+    uint64_t k = uint64_t(au) | (uint64_t(av) << 4) | (uint64_t(aw) << 8) |
+                 (uint64_t(minf) << 12) | (uint64_t(magf) << 16) |
+                 (aniso ? 0x100000ull : 0ull) | (upscale ? 0x200000ull : 0ull);
     auto it = g_samp_cache.find(k);
     if (it != g_samp_cache.end()) return it->second;
 
     D3D11_SAMPLER_DESC d{};
     d.AddressU = d3d_addr_to_dx11(au);
     d.AddressV = d3d_addr_to_dx11(av);
-    d.AddressW = D3D11_TEXTURE_ADDRESS_WRAP;
+    d.AddressW = d3d_addr_to_dx11(aw);
     d.MaxLOD = D3D11_FLOAT32_MAX;
     if (aniso && minf >= 2 && magf >= 2) {
         d.Filter = D3D11_FILTER_ANISOTROPIC;
@@ -456,6 +461,16 @@ void init_quad_and_white() {
         g_dev->CreateShaderResourceView(wtex, nullptr, &g_white_srv);
         wtex->Release();
     }
+    D3D11_TEXTURE3D_DESC wt3{};
+    wt3.Width = wt3.Height = wt3.Depth = 1; wt3.MipLevels = 1;
+    wt3.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    wt3.Usage = D3D11_USAGE_IMMUTABLE; wt3.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+    D3D11_SUBRESOURCE_DATA ws3{&white, 4, 4};
+    ID3D11Texture3D* wtex3 = nullptr;
+    if (SUCCEEDED(g_dev->CreateTexture3D(&wt3, &ws3, &wtex3))) {
+        g_dev->CreateShaderResourceView(wtex3, nullptr, &g_white_srv_3d);
+        wtex3->Release();
+    }
 }
 
 void draw_2d_quads(const std::vector<QuadVert>& verts, ID3D11ShaderResourceView* srv) {
@@ -479,7 +494,7 @@ void draw_2d_quads(const std::vector<QuadVert>& verts, ID3D11ShaderResourceView*
     g_ctx->VSSetShader(g_quad_vs, nullptr, 0);
     g_ctx->PSSetShader(g_blit_ps, nullptr, 0);
     g_ctx->PSSetShaderResources(0, 1, &srv);
-    ID3D11SamplerState* ss = get_sampler(3, 3, 1, 1);
+    ID3D11SamplerState* ss = get_sampler(3, 3, 3, 1, 1);
     g_ctx->PSSetSamplers(0, 1, &ss);
     g_ctx->Draw(copy_n, 0);
 }
@@ -676,7 +691,7 @@ bool d3d11_init(void* sdl_win, const RendererSettings& settings) {
     g_dyn_vb     = mk_buf(DYN_VB_BYTES, D3D11_BIND_VERTEX_BUFFER);
     g_dyn_ib     = mk_buf(DYN_IB_BYTES, D3D11_BIND_INDEX_BUFFER);
     g_cb_vs_nv2a = mk_buf(192 * 16, D3D11_BIND_CONSTANT_BUFFER);
-    g_cb_vs_scr  = mk_buf(32, D3D11_BIND_CONSTANT_BUFFER);
+    g_cb_vs_scr  = mk_buf(48, D3D11_BIND_CONSTANT_BUFFER);
     g_cb_ff_vs   = mk_buf(640, D3D11_BIND_CONSTANT_BUFFER);
     g_cb_ps_nv2a = mk_buf(352, D3D11_BIND_CONSTANT_BUFFER);
     g_cb_ff_ps   = mk_buf(112, D3D11_BIND_CONSTANT_BUFFER);
@@ -706,6 +721,7 @@ void d3d11_shutdown() {
     if (g_bink_srv) { g_bink_srv->Release(); g_bink_srv = nullptr; }
     if (g_bink_tex) { g_bink_tex->Release(); g_bink_tex = nullptr; }
     if (g_white_srv) { g_white_srv->Release(); g_white_srv = nullptr; }
+    if (g_white_srv_3d) { g_white_srv_3d->Release(); g_white_srv_3d = nullptr; }
     if (g_quad_vb) { g_quad_vb->Release(); g_quad_vb = nullptr; }
     if (g_quad_il) { g_quad_il->Release(); g_quad_il = nullptr; }
     if (g_quad_vs) { g_quad_vs->Release(); g_quad_vs = nullptr; }
@@ -799,6 +815,53 @@ void d3d11_upload_texture(GpuTextureObj* t, uint32_t palette_va) {
         : DXGI_FORMAT_B8G8R8A8_UNORM;
 
     uint32_t mips = std::max<uint32_t>(1, t->levels);
+    const uint32_t* pal = (palette_va && mem_ptr(palette_va)) ? reinterpret_cast<const uint32_t*>(mem_ptr(palette_va)) : nullptr;
+
+    if (t->is_volume) {
+        uint32_t depth = std::max<uint32_t>(1, t->depth);
+        if (!t->dx_tex) {
+            D3D11_TEXTURE3D_DESC td{};
+            td.Width = t->width;
+            td.Height = t->height;
+            td.Depth = depth;
+            td.MipLevels = mips;
+            td.Format = dx_fmt;
+            td.Usage = D3D11_USAGE_DEFAULT;
+            td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+            ID3D11Texture3D* tex3d = nullptr;
+            if (FAILED(g_dev->CreateTexture3D(&td, nullptr, &tex3d))) return;
+            t->dx_tex = tex3d;
+
+            ID3D11ShaderResourceView* srv = nullptr;
+            g_dev->CreateShaderResourceView(tex3d, nullptr, &srv);
+            t->dx_srv = srv;
+        }
+        auto* dx_tex3d = static_cast<ID3D11Texture3D*>(t->dx_tex);
+        size_t src_off = 0;
+        uint32_t mw = t->width, mh = t->height, md = depth;
+        std::vector<uint8_t> scratch_dxt;
+        for (uint32_t lvl = 0; lvl < mips; ++lvl) {
+            UINT subres = D3D11CalcSubresource(lvl, 0, mips);
+            size_t consumed = 0;
+            if (is_dxt) {
+                uint32_t bw = std::max<uint32_t>(1, (mw + 3u) / 4u);
+                uint32_t bh = std::max<uint32_t>(1, (mh + 3u) / 4u);
+                uint32_t bpb = (f == 0x0Cu) ? 8u : 16u;
+                xb_unpack_dxt_volume(src_base + src_off, mw, mh, md, f, scratch_dxt, consumed);
+                g_ctx->UpdateSubresource(dx_tex3d, subres, nullptr, scratch_dxt.data(), bw * bpb, bw * bh * bpb);
+            } else {
+                xb_decode_volume_mip_to_bgra(src_base + src_off, mw, mh, md, f, pal, g_scratch_rgba, consumed);
+                g_ctx->UpdateSubresource(dx_tex3d, subres, nullptr, g_scratch_rgba.data(), mw * 4u, mw * mh * 4u);
+            }
+            src_off += consumed;
+            mw = std::max<uint32_t>(1, mw >> 1);
+            mh = std::max<uint32_t>(1, mh >> 1);
+            md = std::max<uint32_t>(1, md >> 1);
+        }
+        t->dirty = false;
+        return;
+    }
+
     uint32_t faces = t->is_cube ? 6u : 1u;
     if (!t->dx_tex) {
         D3D11_TEXTURE2D_DESC td{};
@@ -827,7 +890,6 @@ void d3d11_upload_texture(GpuTextureObj* t, uint32_t palette_va) {
     }
 
     auto* dx_tex = static_cast<ID3D11Texture2D*>(t->dx_tex);
-    const uint32_t* pal = (palette_va && mem_ptr(palette_va)) ? reinterpret_cast<const uint32_t*>(mem_ptr(palette_va)) : nullptr;
     size_t src_off = 0;
 
     for (uint32_t face = 0; face < faces; ++face) {
@@ -896,6 +958,9 @@ void d3d11_draw(const DrawStateSnapshot& st) {
     ID3D11ShaderResourceView* srvs[4]{};
     ID3D11SamplerState* samps[4]{};
     for (int s = 0; s < 4; ++s) {
+        bool expect_vol = (st.ps->tex_is_volume_mask & (1 << s)) != 0;
+        bool expect_cube = !expect_vol && (st.ps->tex_is_cube_mask & (1 << s)) != 0;
+        ID3D11ShaderResourceView* fallback = expect_vol ? g_white_srv_3d : (expect_cube ? nullptr : g_white_srv);
         if (st.tex[s]) {
             if (st.tex[s]->dirty && !st.tex[s]->is_render_target) {
                 d3d11_upload_texture(st.tex[s], st.current_palette_va);
@@ -903,16 +968,24 @@ void d3d11_draw(const DrawStateSnapshot& st) {
                 if (st.tex[s]->is_render_target) ensure_dx_rt(st.tex[s]);
                 else d3d11_upload_texture(st.tex[s], st.current_palette_va);
             }
-            srvs[s] = st.tex[s]->dx_srv ? static_cast<ID3D11ShaderResourceView*>(st.tex[s]->dx_srv) : g_white_srv;
+            bool type_match = (st.tex[s]->is_volume == expect_vol) && (st.tex[s]->is_cube == expect_cube);
+            srvs[s] = (st.tex[s]->dx_srv && type_match) ? static_cast<ID3D11ShaderResourceView*>(st.tex[s]->dx_srv) : fallback;
         } else {
-            srvs[s] = g_white_srv;
+            srvs[s] = fallback;
         }
-        samps[s] = get_sampler(st.addr_u[s], st.addr_v[s], st.min_filter[s], st.mag_filter[s], gfx_upscale_texture(st, s));
+        samps[s] = get_sampler(st.addr_u[s], st.addr_v[s], st.addr_w[s], st.min_filter[s], st.mag_filter[s], gfx_upscale_texture(st, s));
     }
     g_ctx->PSSetShaderResources(0, 4, srvs);
     g_ctx->PSSetSamplers(0, 4, samps);
 
     GfxTransformParams tp = gfx_compute_transform_params(st, rt_w, rt_h, g_cfg.widescreen, g_cfg.unstretched_hud);
+    if (!st.custom_rt) {
+        if (!(st.vs && st.vs->is_screenspace) || tp.scale_x >= 0.999f) {
+            g_frame_has_fullwidth_draw = true;
+        } else {
+            g_frame_max_ss_scale_x = std::max(g_frame_max_ss_scale_x, tp.scale_x);
+        }
+    }
 
     if (st.is_programmable_vs && st.vs_consts) {
         D3D11_MAPPED_SUBRESOURCE m{};
@@ -921,8 +994,12 @@ void d3d11_draw(const DrawStateSnapshot& st) {
             g_ctx->Unmap(g_cb_vs_nv2a, 0);
         }
         if (SUCCEEDED(g_ctx->Map(g_cb_vs_scr, 0, D3D11_MAP_WRITE_DISCARD, 0, &m))) {
-            float sc[8] = {tp.ss_w, tp.ss_h, tp.scale_x, st.vs->is_screenspace ? 1.0f : 0.0f, 1, 0, 0, 0};
-            std::memcpy(m.pData, sc, 32);
+            float sc[12] = {
+                tp.ss_w, tp.ss_h, tp.scale_x, st.vs->is_screenspace ? 1.0f : 0.0f,
+                1.0f, st.fog_enable ? 1.0f : 0.0f, static_cast<float>(st.fog_mode), 0.0f,
+                st.fog_start, st.fog_end, st.fog_density, 0.0f
+            };
+            std::memcpy(m.pData, sc, sizeof(sc));
             g_ctx->Unmap(g_cb_vs_scr, 0);
         }
         ID3D11Buffer* cbs[2] = {g_cb_vs_nv2a, g_cb_vs_scr};
@@ -1195,14 +1272,33 @@ void d3d11_present() {
         }
         g_has_resolved_frame = true;
     }
+    if (g_draw_calls > 0) {
+        g_last_present_crop_sx = (g_cfg.unstretched_hud && !g_frame_has_fullwidth_draw &&
+                                  g_frame_max_ss_scale_x > 0.01f && g_frame_max_ss_scale_x < 0.999f)
+                                 ? g_frame_max_ss_scale_x : 1.0f;
+    }
+    if (!g_cfg.unstretched_hud) {
+        g_last_present_crop_sx = 1.0f;
+    }
     if (launcher_active || !g_has_resolved_frame) {
         float bg[4] = {0.05f, 0.06f, 0.09f, 1.0f};
         g_ctx->OMSetRenderTargets(1, &g_back_rtv, nullptr);
         g_ctx->ClearRenderTargetView(g_back_rtv, bg);
     } else {
+        float crop_sx = g_last_present_crop_sx;
+        float u0 = 0.0f, u1 = 1.0f;
+        float x0 = -1.0f, x1 = 1.0f;
+        if (crop_sx < 0.999f) {
+            float blk[4] = {0.0f, 0.0f, 0.0f, 1.0f};
+            g_ctx->ClearRenderTargetView(g_back_rtv, blk);
+            x0 = -crop_sx;
+            x1 =  crop_sx;
+            u0 = 0.5f - 0.5f * crop_sx;
+            u1 = 0.5f + 0.5f * crop_sx;
+        }
         QuadVert fsq[6] = {
-            {-1,  1, 0, 0, 0xFFFFFFFFu}, { 1,  1, 1, 0, 0xFFFFFFFFu}, {-1, -1, 0, 1, 0xFFFFFFFFu},
-            { 1,  1, 1, 0, 0xFFFFFFFFu}, { 1, -1, 1, 1, 0xFFFFFFFFu}, {-1, -1, 0, 1, 0xFFFFFFFFu}
+            {x0,  1, u0, 0, 0xFFFFFFFFu}, {x1,  1, u1, 0, 0xFFFFFFFFu}, {x0, -1, u0, 1, 0xFFFFFFFFu},
+            {x1,  1, u1, 0, 0xFFFFFFFFu}, {x1, -1, u1, 1, 0xFFFFFFFFu}, {x0, -1, u0, 1, 0xFFFFFFFFu}
         };
         D3D11_VIEWPORT vp{0, 0, static_cast<float>(g_cfg.width), static_cast<float>(g_cfg.height), 0, 1};
         g_ctx->RSSetViewports(1, &vp);
@@ -1222,7 +1318,7 @@ void d3d11_present() {
         g_ctx->VSSetShader(g_quad_vs, nullptr, 0);
         g_ctx->PSSetShader((g_cfg.bloom_sharpen && g_post_ps) ? g_post_ps : g_blit_ps, nullptr, 0);
         g_ctx->PSSetShaderResources(0, 1, &g_resolve_srv);
-        ID3D11SamplerState* ss = get_sampler(3, 3, 2, 2);
+        ID3D11SamplerState* ss = get_sampler(3, 3, 3, 2, 2);
         g_ctx->PSSetSamplers(0, 1, &ss);
         g_ctx->Draw(6, 0);
     }
@@ -1248,6 +1344,8 @@ void d3d11_present() {
     g_clear_calls = 0;
     g_draw_skipped_shader = 0;
     g_draw_skipped_vert = 0;
+    g_frame_has_fullwidth_draw = false;
+    g_frame_max_ss_scale_x = 0.0f;
 
     gfx_pace_frame(g_cfg.fps_cap);
 }

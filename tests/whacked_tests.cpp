@@ -2,6 +2,7 @@
 #include "runtime/cpu_context.h"
 #include "runtime/hle_common.h"
 #include "runtime/net_lobby.h"
+#include "runtime/tex_decode.h"
 #include "runtime/xbox_mem.h"
 #include "runtime/xiso_vfs.h"
 #include "rl_achievements.h"
@@ -556,6 +557,93 @@ void test_kernel_shutdown_and_wait() {
     xbox_mem_shutdown();
 }
 
+void test_tex_decode_and_dxt5_alpha() {
+    // Swizzled vs linear format classification
+    CHECK(!xb_is_linear_format(0x19u) && !xb_is_linear_format(0x1Au),
+          "swizzled A8 (0x19) and A8L8 (0x1A) are not classified as linear");
+    CHECK(xb_is_linear_format(0x13u) && xb_is_linear_format(0x1Bu) &&
+          xb_is_linear_format(0x1Cu) && xb_is_linear_format(0x1Fu) &&
+          xb_is_linear_format(0x20u),
+          "linear L8/AL8/X1R5G5B5/A8/A8L8 formats are classified as linear");
+    CHECK(xb_tex_bpp(0x19u) == 1u && xb_tex_bpp(0x1Fu) == 1u &&
+          xb_tex_bpp(0x13u) == 1u && xb_tex_bpp(0x1Bu) == 1u &&
+          xb_tex_bpp(0x1Au) == 2u && xb_tex_bpp(0x20u) == 2u &&
+          xb_tex_bpp(0x1Cu) == 2u && xb_tex_bpp(0x1Eu) == 4u,
+          "Xbox texture bytes-per-pixel table matches NV2A format specs");
+
+    // Swizzled 2x2 A8L8 decode: Morton order (0,0)=0, (1,0)=1, (0,1)=2, (1,1)=3
+    uint8_t a8l8_swz[8] = {10, 100, 20, 150, 30, 200, 40, 250};
+    std::vector<uint32_t> out;
+    size_t consumed = 0;
+    xb_decode_mip_to_bgra(a8l8_swz, 2, 2, 0x1Au, 0, nullptr, out, consumed);
+    CHECK(consumed == 8 && out.size() == 4 &&
+          out[0] == ((100u << 24) | (10u << 16) | (10u << 8) | 10u) &&
+          out[1] == ((150u << 24) | (20u << 16) | (20u << 8) | 20u) &&
+          out[2] == ((200u << 24) | (30u << 16) | (30u << 8) | 30u) &&
+          out[3] == ((250u << 24) | (40u << 16) | (40u << 8) | 40u),
+          "swizzled A8L8 (0x1A) decodes luminance and alpha accurately");
+
+    // Linear 2x2 A8 (0x1F) with row pitch override
+    uint8_t a8_lin[8] = {0, 128, 99, 99, 64, 255, 99, 99};
+    xb_decode_mip_to_bgra(a8_lin, 2, 2, 0x1Fu, 4, nullptr, out, consumed);
+    CHECK(consumed == 8 && out[0] == 0x00FFFFFFu && out[1] == 0x80FFFFFFu &&
+          out[2] == 0x40FFFFFFu && out[3] == 0xFFFFFFFFu,
+          "linear A8 (0x1F) decodes 8-bit alpha with row pitch");
+
+    // Linear A1R5G5B5 (0x10) keeps 1-bit alpha while X1R5G5B5 (0x03, 0x1C) forces opaque
+    uint8_t a1_px[2] = {0x00, 0x00}; // alpha bit 0 -> transparent
+    xb_decode_mip_to_bgra(a1_px, 1, 1, 0x10u, 0, nullptr, out, consumed);
+    CHECK((out[0] >> 24) == 0u, "LIN_A1R5G5B5 (0x10) preserves transparent alpha bit");
+    xb_decode_mip_to_bgra(a1_px, 1, 1, 0x1Cu, 0, nullptr, out, consumed);
+    CHECK((out[0] >> 24) == 255u, "LIN_X1R5G5B5 (0x1C) forces opaque alpha");
+
+    // DXT5 alpha block encode/decode round-trip preserves soft gradient (not solid 255)
+    uint8_t src_a[16];
+    for (int i = 0; i < 16; ++i) src_a[i] = static_cast<uint8_t>(i * 17);
+    uint8_t dxt5_blk[16]{};
+    xb_encode_dxt5_alpha_block(src_a, dxt5_blk);
+    xb_decode_dxt_to_bgra(dxt5_blk, 4, 4, 0x0Fu, out);
+    int max_err = 0;
+    for (int i = 0; i < 16; ++i) {
+        int dec_a = static_cast<int>((out[i] >> 24) & 0xFFu);
+        max_err = std::max(max_err, std::abs(dec_a - int(src_a[i])));
+    }
+    CHECK(max_err <= 19 && ((out[0] >> 24) == 0u) && ((out[15] >> 24) == 255u),
+          "DXT5 alpha block encoder preserves full 0..255 alpha gradient");
+
+    // NV2A 4-slice-interleaved 3D DXT3 volume unpacks to slice-major (z, by, bx) order
+    constexpr uint32_t vw = 8, vh = 8, vd = 8, bw = 2, bh = 2, bpb = 16;
+    std::vector<uint8_t> vol_src(bw * bh * vd * bpb, 0);
+    for (uint32_t bz = 0; bz < vd / 4u; ++bz) {
+        for (uint32_t by = 0; by < bh; ++by) {
+            for (uint32_t bx = 0; bx < bw; ++bx) {
+                for (uint32_t dz = 0; dz < 4u; ++dz) {
+                    uint32_t z = bz * 4u + dz;
+                    uint8_t tag = static_cast<uint8_t>((z << 4) | (by << 2) | bx);
+                    size_t off = (((static_cast<size_t>(bz) * bh + by) * bw + bx) * 4u + dz) * bpb;
+                    std::memset(vol_src.data() + off, tag, bpb);
+                }
+            }
+        }
+    }
+    std::vector<uint8_t> vol_out;
+    size_t vol_consumed = 0;
+    xb_unpack_dxt_volume(vol_src.data(), vw, vh, vd, 0x0Eu, vol_out, vol_consumed);
+    bool vol_ok = (vol_consumed == 512u && vol_out.size() == 512u);
+    for (uint32_t z = 0; z < vd && vol_ok; ++z) {
+        for (uint32_t by = 0; by < bh && vol_ok; ++by) {
+            for (uint32_t bx = 0; bx < bw && vol_ok; ++bx) {
+                uint8_t expect = static_cast<uint8_t>((z << 4) | (by << 2) | bx);
+                size_t off = ((static_cast<size_t>(z) * bh + by) * bw + bx) * bpb;
+                for (uint32_t k = 0; k < bpb; ++k) {
+                    if (vol_out[off + k] != expect) { vol_ok = false; break; }
+                }
+            }
+        }
+    }
+    CHECK(vol_ok, "NV2A 3D DXT3 volume unpacks 4-slice-interleaved blocks to slice-major order");
+}
+
 } // namespace
 
 int main() {
@@ -572,6 +660,7 @@ int main() {
     test_kernel_shutdown_and_wait();
     test_net_room_code_crc8();
     test_rl_achievements_rules();
+    test_tex_decode_and_dxt5_alpha();
 
     audio_shutdown();
     std::printf("\nTotal failures: %d\n", g_failures);

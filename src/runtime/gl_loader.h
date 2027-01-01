@@ -62,6 +62,8 @@
     X(PFNGLVERTEXATTRIBIPOINTERPROC,      glVertexAttribIPointer) \
     X(PFNGLACTIVETEXTUREPROC,             glActiveTexture) \
     X(PFNGLCOMPRESSEDTEXIMAGE2DPROC,      glCompressedTexImage2D) \
+    X(PFNGLTEXIMAGE3DPROC,                glTexImage3D) \
+    X(PFNGLCOMPRESSEDTEXIMAGE3DPROC,      glCompressedTexImage3D) \
     X(PFNGLGENERATEMIPMAPPROC,            glGenerateMipmap) \
     X(PFNGLGENFRAMEBUFFERSPROC,           glGenFramebuffers) \
     X(PFNGLDELETEFRAMEBUFFERSPROC,        glDeleteFramebuffers) \

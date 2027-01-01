@@ -94,7 +94,7 @@ DXGI_FORMAT vsdt_to_dxgi(uint8_t type) {
 std::string cache_file_path(const char* prefix, uint64_t key) {
     if (g_cache_dir.empty()) return {};
     char buf[64];
-    std::snprintf(buf, sizeof(buf), "%s_v3_%016llX.dxbc", prefix, static_cast<unsigned long long>(key));
+    std::snprintf(buf, sizeof(buf), "%s_v5_%016llX.dxbc", prefix, static_cast<unsigned long long>(key));
     return (fs::path(g_cache_dir) / buf).string();
 }
 
@@ -281,7 +281,11 @@ std::string generate_xvu_vs(const Nv2aVertexDecl& decl, const uint8_t* xvu_bytes
     if (glsl) {
         ss << "#version 330 core\n"
            << "layout(std140) uniform NV2AVSConsts { vec4 c[192]; };\n"
-           << "layout(std140) uniform NV2AScreenCB { float vpW; float vpH; float widescreenScale; float isSS; float yFlip; float pad0; float pad1; float pad2; };\n";
+           << "layout(std140) uniform NV2AScreenCB {\n"
+           << "    float vpW; float vpH; float widescreenScale; float isSS;\n"
+           << "    float yFlip; float fogEnable; float fogMode; float pad0;\n"
+           << "    float fogStart; float fogEnd; float fogDensity; float pad1;\n"
+           << "};\n";
         ss << decl_vs_input_struct(decl, true, has_reg);
         ss << "out vec4 vs_oD0;\n"
            << "out vec4 vs_oD1;\n"
@@ -293,7 +297,11 @@ std::string generate_xvu_vs(const Nv2aVertexDecl& decl, const uint8_t* xvu_bytes
            << "void main() {\n";
     } else {
         ss << "cbuffer NV2AVSConsts : register(b0) { float4 c[192]; };\n"
-           << "cbuffer NV2AScreenCB : register(b1) { float vpW; float vpH; float widescreenScale; float isSS; };\n";
+           << "cbuffer NV2AScreenCB : register(b1) {\n"
+           << "    float vpW; float vpH; float widescreenScale; float isSS;\n"
+           << "    float yFlip; float fogEnable; float fogMode; float pad0;\n"
+           << "    float fogStart; float fogEnd; float fogDensity; float pad1;\n"
+           << "};\n";
         ss << decl_vs_input_struct(decl, false, has_reg);
         ss << "struct VS_OUT {\n"
            << "    float4 oPos  : SV_POSITION;\n"
@@ -447,9 +455,20 @@ std::string generate_xvu_vs(const Nv2aVertexDecl& decl, const uint8_t* xvu_bytes
            << "    gl_Position.z = gl_Position.z * 2.0 - gl_Position.w;\n"
            << "    vs_oD0 = " << sat("oD0") << ";\n"
            << "    vs_oD1 = " << sat("oD1") << ";\n"
-           << "    vs_oT0 = oT0; vs_oT1 = oT1; vs_oT2 = oT2; vs_oT3 = oT3;\n"
-           << "    vs_oFog = " << sat("oFog") << ";\n"
-           << "}\n";
+           << "    vs_oT0 = oT0; vs_oT1 = oT1; vs_oT2 = oT2; vs_oT3 = oT3;\n";
+        if (is_screenspace) {
+            ss << "    vs_oFog = 1.0;\n";
+        } else {
+            ss << "    float _fogF = 1.0;\n"
+               << "    if (fogEnable > 0.5) {\n"
+               << "        if (fogMode > 2.5) { float _fd = fogEnd - fogStart; _fogF = (abs(_fd) > 1e-4) ? clamp((fogEnd - oFog) / _fd, 0.0, 1.0) : 1.0; }\n"
+               << "        else if (fogMode > 1.5) { float _e = fogDensity * max(oFog, 0.0); _fogF = clamp(exp(-(_e * _e)), 0.0, 1.0); }\n"
+               << "        else if (fogMode > 0.5) { _fogF = clamp(exp(-fogDensity * max(oFog, 0.0)), 0.0, 1.0); }\n"
+               << "        else _fogF = clamp(oFog, 0.0, 1.0);\n"
+               << "    }\n"
+               << "    vs_oFog = _fogF;\n";
+        }
+        ss << "}\n";
     } else {
         ss << "    VS_OUT vout;\n";
         if (is_screenspace) {
@@ -462,9 +481,20 @@ std::string generate_xvu_vs(const Nv2aVertexDecl& decl, const uint8_t* xvu_bytes
         }
         ss << "    vout.oD0 = saturate(oD0);\n"
            << "    vout.oD1 = saturate(oD1);\n"
-           << "    vout.oT0 = oT0; vout.oT1 = oT1; vout.oT2 = oT2; vout.oT3 = oT3;\n"
-           << "    vout.oFog = saturate(oFog);\n"
-           << "    return vout;\n}\n";
+           << "    vout.oT0 = oT0; vout.oT1 = oT1; vout.oT2 = oT2; vout.oT3 = oT3;\n";
+        if (is_screenspace) {
+            ss << "    vout.oFog = 1.0;\n";
+        } else {
+            ss << "    float _fogF = 1.0;\n"
+               << "    if (fogEnable > 0.5) {\n"
+               << "        if (fogMode > 2.5) { float _fd = fogEnd - fogStart; _fogF = (abs(_fd) > 1e-4) ? clamp((fogEnd - oFog) / _fd, 0.0, 1.0) : 1.0; }\n"
+               << "        else if (fogMode > 1.5) { float _e = fogDensity * max(oFog, 0.0); _fogF = clamp(exp(-(_e * _e)), 0.0, 1.0); }\n"
+               << "        else if (fogMode > 0.5) { _fogF = clamp(exp(-fogDensity * max(oFog, 0.0)), 0.0, 1.0); }\n"
+               << "        else _fogF = clamp(oFog, 0.0, 1.0);\n"
+               << "    }\n"
+               << "    vout.oFog = _fogF;\n";
+        }
+        ss << "    return vout;\n}\n";
     }
     return ss.str();
 }
@@ -712,7 +742,7 @@ std::string upscaled_texture_sample(bool glsl, int stage, const std::string& uv)
            ", " + uv + ", texScale[" + slot + "].zw)";
 }
 
-std::string generate_xpu_ps(const uint32_t psdef[60], bool glsl) {
+std::string generate_xpu_ps(const uint32_t psdef[60], bool glsl, uint8_t vol_mask, uint8_t cube_mask) {
     const uint32_t* alpha_in   = &psdef[0];
     uint32_t final_abcd        = psdef[8];
     uint32_t final_efg         = psdef[9];
@@ -734,18 +764,23 @@ std::string generate_xpu_ps(const uint32_t psdef[60], bool glsl) {
 
     std::ostringstream ss;
     if (glsl) {
-        ss << "#version 330 core\n"
-           << "uniform sampler2D tex0; uniform sampler2D tex1;\n"
-           << "uniform sampler2D tex2; uniform sampler2D tex3;\n"
-           << "layout(std140) uniform NV2APSConsts { vec4 pc[16]; vec4 alphaTest; vec4 fogColor; vec4 texScale[4]; };\n"
+        ss << "#version 330 core\n";
+        for (int s = 0; s < 4; ++s) {
+            bool vol = (vol_mask & (1 << s)) != 0;
+            bool cube = !vol && (cube_mask & (1 << s)) != 0;
+            ss << "uniform " << (vol ? "sampler3D" : (cube ? "samplerCube" : "sampler2D")) << " tex" << s << ";\n";
+        }
+        ss << "layout(std140) uniform NV2APSConsts { vec4 pc[16]; vec4 alphaTest; vec4 fogColor; vec4 texScale[4]; };\n"
            << "in vec4 vs_oD0; in vec4 vs_oD1; in vec4 vs_oT0; in vec4 vs_oT1; in vec4 vs_oT2; in vec4 vs_oT3; in float vs_oFog;\n"
            << "layout(location = 0) out vec4 FragColor;\n";
     } else {
-        ss << "Texture2D tex0 : register(t0); Texture2D tex1 : register(t1);\n"
-           << "Texture2D tex2 : register(t2); Texture2D tex3 : register(t3);\n"
-           << "SamplerState samp0 : register(s0); SamplerState samp1 : register(s1);\n"
-           << "SamplerState samp2 : register(s2); SamplerState samp3 : register(s3);\n"
-           << "cbuffer NV2APSConsts : register(b0) { float4 pc[16]; float4 alphaTest; float4 fogColor; float4 texScale[4]; };\n"
+        for (int s = 0; s < 4; ++s) {
+            bool vol = (vol_mask & (1 << s)) != 0;
+            bool cube = !vol && (cube_mask & (1 << s)) != 0;
+            ss << (vol ? "Texture3D" : (cube ? "TextureCube" : "Texture2D")) << " tex" << s << " : register(t" << s << ");\n"
+               << "SamplerState samp" << s << " : register(s" << s << ");\n";
+        }
+        ss << "cbuffer NV2APSConsts : register(b0) { float4 pc[16]; float4 alphaTest; float4 fogColor; float4 texScale[4]; };\n"
            << "struct PS_IN {\n"
            << "    float4 oPos : SV_POSITION;\n"
            << "    float4 v0   : COLOR0; float4 v1 : COLOR1;\n"
@@ -763,14 +798,35 @@ std::string generate_xpu_ps(const uint32_t psdef[60], bool glsl) {
     for (int s = 0; s < 4; ++s) {
         uint32_t tm = (tex_modes >> (s * 5)) & 0x1Fu;
         std::string tc = tc_name(s);
-        const std::string scale = " * texScale[" + std::to_string(s) + "].xy";
+        std::string slot = std::to_string(s);
+        bool vol = (vol_mask & (1 << s)) != 0;
+        bool cube = !vol && (cube_mask & (1 << s)) != 0;
+        const std::string scale = " * texScale[" + slot + "].xy";
         if (tm == 1u || tm == 2u || tm == 3u) {
             const std::string w = "(abs(" + tc + ".w - 1.0) < 1e-4 ? 1.0 : max(" + tc + ".w, 1e-5))";
-            ss << "    t" << s << " = " << upscaled_texture_sample(glsl, s, "(" + tc + ".xy / " + w + ")" + scale) << ";\n";
+            if (vol) {
+                std::string f3c = std::string(glsl ? "vec3" : "float3") + "((" + tc + ".xy / " + w + ")" + scale + ", " + tc + ".z / " + w + ")";
+                ss << "    t" << s << " = " << (glsl ? ("texture(tex" + slot + ", " + f3c + ")")
+                                                     : ("tex" + slot + ".Sample(samp" + slot + ", " + f3c + ")")) << ";\n";
+            } else if (cube) {
+                ss << "    t" << s << " = " << (glsl ? ("texture(tex" + slot + ", " + tc + ".xyz)")
+                                                     : ("tex" + slot + ".Sample(samp" + slot + ", " + tc + ".xyz)")) << ";\n";
+            } else {
+                ss << "    t" << s << " = " << upscaled_texture_sample(glsl, s, "(" + tc + ".xy / " + w + ")" + scale) << ";\n";
+            }
         } else if (tm == 4u) {
             ss << "    t" << s << " = " << tc << ";\n";
         } else if (tm != 0u) {
-            ss << "    t" << s << " = " << upscaled_texture_sample(glsl, s, tc + ".xy" + scale) << ";\n";
+            if (vol) {
+                std::string f3c = std::string(glsl ? "vec3" : "float3") + "(" + tc + ".xy" + scale + ", " + tc + ".z)";
+                ss << "    t" << s << " = " << (glsl ? ("texture(tex" + slot + ", " + f3c + ")")
+                                                     : ("tex" + slot + ".Sample(samp" + slot + ", " + f3c + ")")) << ";\n";
+            } else if (cube) {
+                ss << "    t" << s << " = " << (glsl ? ("texture(tex" + slot + ", " + tc + ".xyz)")
+                                                     : ("tex" + slot + ".Sample(samp" + slot + ", " + tc + ".xyz)")) << ";\n";
+            } else {
+                ss << "    t" << s << " = " << upscaled_texture_sample(glsl, s, tc + ".xy" + scale) << ";\n";
+            }
         }
     }
     ss << "    " << f4 << " r0 = " << f4 << "(t0.rgb, t0.a);\n"
@@ -937,16 +993,18 @@ std::string generate_ff_ps(const Nv2aFFPSKey& cfg, bool glsl) {
     if (glsl) {
         ss << "#version 330 core\n";
         for (int s = 0; s < 4; ++s) {
-            bool cube = (cfg.tex_is_cube_mask & (1 << s)) != 0;
-            ss << "uniform " << (cube ? "samplerCube" : "sampler2D") << " tex" << s << ";\n";
+            bool vol = (cfg.tex_is_volume_mask & (1 << s)) != 0;
+            bool cube = !vol && (cfg.tex_is_cube_mask & (1 << s)) != 0;
+            ss << "uniform " << (vol ? "sampler3D" : (cube ? "samplerCube" : "sampler2D")) << " tex" << s << ";\n";
         }
         ss << "layout(std140) uniform FFPSCB { vec4 texFactor; vec4 alphaTest; vec4 fogColor; vec4 texScale[4]; };\n"
            << "in vec4 vs_oD0; in vec4 vs_oD1; in vec4 vs_oT0; in vec4 vs_oT1; in vec4 vs_oT2; in vec4 vs_oT3; in float vs_oFog;\n"
            << "layout(location = 0) out vec4 FragColor;\n";
     } else {
         for (int s = 0; s < 4; ++s) {
-            bool cube = (cfg.tex_is_cube_mask & (1 << s)) != 0;
-            ss << (cube ? "TextureCube" : "Texture2D") << " tex" << s << " : register(t" << s << ");\n"
+            bool vol = (cfg.tex_is_volume_mask & (1 << s)) != 0;
+            bool cube = !vol && (cfg.tex_is_cube_mask & (1 << s)) != 0;
+            ss << (vol ? "Texture3D" : (cube ? "TextureCube" : "Texture2D")) << " tex" << s << " : register(t" << s << ");\n"
                << "SamplerState samp" << s << " : register(s" << s << ");\n";
         }
         ss << "cbuffer FFPSCB : register(b0) { float4 texFactor; float4 alphaTest; float4 fogColor; float4 texScale[4]; };\n"
@@ -1005,12 +1063,20 @@ std::string generate_ff_ps(const Nv2aFFPSKey& cfg, bool glsl) {
     for (int s = 0; s < 4; ++s) {
         if (!(cfg.tex_bound_mask & (1 << s))) continue;
         std::string tc = std::string(glsl ? "vs_oT" : "pin.tc") + std::to_string(s);
-        bool cube = (cfg.tex_is_cube_mask & (1 << s)) != 0;
-        std::string coord = cube ? (tc + ".xyz") : (tc + ".xy * texScale[" + std::to_string(s) + "].xy");
-        std::string samp = upscaled_texture_sample(glsl, s, coord);
-        if (cube) {
-            samp = glsl ? ("texture(tex" + std::to_string(s) + ", " + coord + ")")
-                        : ("tex" + std::to_string(s) + ".Sample(samp" + std::to_string(s) + ", " + coord + ")");
+        std::string slot = std::to_string(s);
+        bool vol = (cfg.tex_is_volume_mask & (1 << s)) != 0;
+        bool cube = !vol && (cfg.tex_is_cube_mask & (1 << s)) != 0;
+        std::string samp;
+        if (vol) {
+            std::string f3c = std::string(glsl ? "vec3" : "float3") + "(" + tc + ".xy * texScale[" + slot + "].xy, " + tc + ".z)";
+            samp = glsl ? ("texture(tex" + slot + ", " + f3c + ")")
+                        : ("tex" + slot + ".Sample(samp" + slot + ", " + f3c + ")");
+        } else if (cube) {
+            std::string coord = tc + ".xyz";
+            samp = glsl ? ("texture(tex" + slot + ", " + coord + ")")
+                        : ("tex" + slot + ".Sample(samp" + slot + ", " + coord + ")");
+        } else {
+            samp = upscaled_texture_sample(glsl, s, tc + ".xy * texScale[" + slot + "].xy");
         }
         ss << "    " << f4 << " t" << s << " = " << samp << ";\n";
     }
@@ -1263,9 +1329,11 @@ const Nv2aCompiledVS* nv2a_get_ff_vs(const Nv2aVertexDecl& decl) {
     return &g_vs_cache[key];
 }
 
-const Nv2aCompiledPS* nv2a_get_xpu_ps(const uint32_t psdef[60]) {
+const Nv2aCompiledPS* nv2a_get_xpu_ps(const uint32_t psdef[60], uint8_t vol_mask, uint8_t cube_mask) {
     if (!psdef) return nullptr;
+    uint8_t masks[2] = {vol_mask, cube_mask};
     uint64_t key = fnv1a_bytes(psdef, 240, 0x58505533ull);
+    key = fnv1a_bytes(masks, 2, key);
 
     std::lock_guard<std::mutex> lk(g_sh_mtx);
     auto it = g_ps_cache.find(key);
@@ -1274,14 +1342,16 @@ const Nv2aCompiledPS* nv2a_get_xpu_ps(const uint32_t psdef[60]) {
     Nv2aCompiledPS res{};
     res.key = key;
     res.tex_modes = psdef[54];
+    res.tex_is_volume_mask = vol_mask;
+    res.tex_is_cube_mask = cube_mask;
 
     if (g_gl_mode) {
-        std::string src = generate_xpu_ps(psdef, true);
+        std::string src = generate_xpu_ps(psdef, true, vol_mask, cube_mask);
         res.gl_ps = compile_gl_shader(GL_FRAGMENT_SHADER, src);
     }
 #ifdef _WIN32
     else if (g_dx_dev) {
-        std::string src = generate_xpu_ps(psdef, false);
+        std::string src = generate_xpu_ps(psdef, false, vol_mask, cube_mask);
         std::vector<uint8_t> bytecode;
         if (compile_hlsl(src, "main", "ps_5_0", "xpu_ps", key, bytecode)) {
             ID3D11PixelShader* ps = nullptr;
@@ -1309,6 +1379,7 @@ const Nv2aCompiledPS* nv2a_get_ff_ps(const Nv2aFFPSKey& cfg) {
     Nv2aCompiledPS res{};
     res.key = key;
     res.tex_is_cube_mask = cfg.tex_is_cube_mask;
+    res.tex_is_volume_mask = cfg.tex_is_volume_mask;
 
     if (g_gl_mode) {
         std::string src = generate_ff_ps(cfg, true);

@@ -57,6 +57,7 @@ struct GpuTextureObj {
     uint32_t gl_fbo = 0;
     uint32_t gl_rbo = 0;
     bool     gl_is_cube = false;
+    bool     gl_is_volume = false;
 };
 
 struct DrawStateSnapshot {
@@ -146,6 +147,7 @@ struct DrawStateSnapshot {
     GpuTextureObj* tex[4]{};
     uint32_t addr_u[4]{1,1,1,1};
     uint32_t addr_v[4]{1,1,1,1};
+    uint32_t addr_w[4]{1,1,1,1};
     uint32_t min_filter[4]{2,2,2,2};
     uint32_t mag_filter[4]{2,2,2,2};
 

@@ -96,6 +96,7 @@ GLuint g_resolve_fbo = 0, g_resolve_tex = 0;
 int g_fb_samples = 1;
 
 GLuint g_white_tex = 0;
+GLuint g_white_tex_3d = 0;
 GLuint g_bink_tex = 0;
 int g_bink_w = 0, g_bink_h = 0;
 
@@ -115,6 +116,10 @@ int g_last_draw_calls = 0;
 int g_clear_calls = 0;
 int g_draw_skipped_shader = 0;
 int g_draw_skipped_vert = 0;
+bool g_has_resolved_frame = false;
+bool g_frame_has_fullwidth_draw = false;
+float g_frame_max_ss_scale_x = 0.0f;
+float g_last_present_crop_sx = 1.0f;
 double g_fps = 60.0;
 auto g_fps_t0 = std::chrono::steady_clock::now();
 int g_fps_frames = 0;
@@ -178,11 +183,12 @@ GLint gl_wrap(uint32_t a) {
     }
 }
 
-GLuint get_sampler(uint32_t au, uint32_t av, uint32_t minf, uint32_t magf, bool upscale) {
+GLuint get_sampler(uint32_t au, uint32_t av, uint32_t aw, uint32_t minf, uint32_t magf, bool upscale) {
     auto& gl = whacked_gl();
     const bool aniso = g_cfg.aniso_16x && !upscale;
-    uint64_t k = uint64_t(au) | (uint64_t(av) << 4) | (uint64_t(minf) << 8) | (uint64_t(magf) << 12) |
-                 (aniso ? 0x10000ull : 0ull) | (upscale ? 0x20000ull : 0ull);
+    uint64_t k = uint64_t(au) | (uint64_t(av) << 4) | (uint64_t(aw) << 8) |
+                 (uint64_t(minf) << 12) | (uint64_t(magf) << 16) |
+                 (aniso ? 0x100000ull : 0ull) | (upscale ? 0x200000ull : 0ull);
     auto it = g_samp_cache.find(k);
     if (it != g_samp_cache.end()) return it->second;
 
@@ -190,7 +196,7 @@ GLuint get_sampler(uint32_t au, uint32_t av, uint32_t minf, uint32_t magf, bool 
     gl.glGenSamplers(1, &s);
     gl.glSamplerParameteri(s, GL_TEXTURE_WRAP_S, gl_wrap(au));
     gl.glSamplerParameteri(s, GL_TEXTURE_WRAP_T, gl_wrap(av));
-    gl.glSamplerParameteri(s, GL_TEXTURE_WRAP_R, GL_REPEAT);
+    gl.glSamplerParameteri(s, GL_TEXTURE_WRAP_R, gl_wrap(aw));
     bool point = !upscale && minf <= 1 && magf <= 1;
     gl.glSamplerParameteri(s, GL_TEXTURE_MIN_FILTER, point ? GL_NEAREST : GL_LINEAR_MIPMAP_LINEAR);
     gl.glSamplerParameteri(s, GL_TEXTURE_MAG_FILTER, point ? GL_NEAREST : GL_LINEAR);
@@ -215,6 +221,7 @@ void release_targets() {
 bool create_targets(int w, int h) {
     auto& gl = whacked_gl();
     release_targets();
+    g_has_resolved_frame = false;
     g_cfg.width = std::max(64, w);
     g_cfg.height = std::max(64, h);
 
@@ -351,6 +358,15 @@ void init_quad_and_white() {
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
     glBindTexture(GL_TEXTURE_2D, 0);
+
+    glGenTextures(1, &g_white_tex_3d);
+    glBindTexture(GL_TEXTURE_3D, g_white_tex_3d);
+    if (whacked_gl().glTexImage3D) {
+        whacked_gl().glTexImage3D(GL_TEXTURE_3D, 0, GL_RGBA8, 1, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, &white);
+    }
+    glTexParameteri(GL_TEXTURE_3D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_3D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    glBindTexture(GL_TEXTURE_3D, 0);
 }
 
 static std::string gl_prog_cache_path(uint64_t key) {
@@ -575,7 +591,7 @@ bool gl_init(void* sdl_win, const RendererSettings& settings) {
         gl.glBufferData(GL_UNIFORM_BUFFER, sz, nullptr, GL_DYNAMIC_DRAW);
     };
     mk_ubo(g_ubo_vs_nv2a, 192 * 16);
-    mk_ubo(g_ubo_vs_scr,  32);
+    mk_ubo(g_ubo_vs_scr,  48);
     mk_ubo(g_ubo_ff_vs,   640);
     mk_ubo(g_ubo_ps,      352);
     gl.glBindBuffer(GL_UNIFORM_BUFFER, 0);
@@ -622,6 +638,7 @@ void gl_shutdown() {
         release_targets();
     }
     if (g_white_tex) { glDeleteTextures(1, &g_white_tex); g_white_tex = 0; }
+    if (g_white_tex_3d) { glDeleteTextures(1, &g_white_tex_3d); g_white_tex_3d = 0; }
     if (g_bink_tex) { glDeleteTextures(1, &g_bink_tex); g_bink_tex = 0; }
     g_prog_cache.clear(); g_samp_cache.clear(); g_static_vbs.clear();
     if (g_gl_ctx) { SDL_GL_DeleteContext(g_gl_ctx); g_gl_ctx = nullptr; }
@@ -685,13 +702,65 @@ void gl_upload_texture(GpuTextureObj* t, uint32_t palette_va) {
     uint32_t faces = t->is_cube ? 6u : 1u;
 
     if (!t->gl_tex) glGenTextures(1, &t->gl_tex);
+    auto& gl = whacked_gl();
+    const uint32_t* pal = (palette_va && mem_ptr(palette_va)) ? reinterpret_cast<const uint32_t*>(mem_ptr(palette_va)) : nullptr;
+
+    if (t->is_volume) {
+        uint32_t depth = std::max<uint32_t>(1, t->depth);
+        t->gl_is_cube = false;
+        t->gl_is_volume = true;
+        glBindTexture(GL_TEXTURE_3D, t->gl_tex);
+        glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+        size_t src_off = 0;
+        uint32_t mw = t->width, mh = t->height, md = depth;
+        std::vector<uint8_t> scratch_dxt;
+        std::vector<uint32_t> slice_rgba;
+        for (uint32_t lvl = 0; lvl < mips; ++lvl) {
+            size_t consumed = 0;
+            if (is_dxt) {
+                uint32_t bw = std::max<uint32_t>(1, (mw + 3u) / 4u);
+                uint32_t bh = std::max<uint32_t>(1, (mh + 3u) / 4u);
+                uint32_t bpb = (f == 0x0Cu) ? 8u : 16u;
+                size_t slice_bytes = static_cast<size_t>(bw) * bh * bpb;
+                xb_unpack_dxt_volume(src_base + src_off, mw, mh, md, f, scratch_dxt, consumed);
+                if (gl.has_s3tc && gl.glCompressedTexImage3D) {
+                    GLenum ifmt = (f == 0x0Cu) ? GL_COMPRESSED_RGBA_S3TC_DXT1_EXT :
+                                  (f == 0x0Eu) ? GL_COMPRESSED_RGBA_S3TC_DXT3_EXT : GL_COMPRESSED_RGBA_S3TC_DXT5_EXT;
+                    gl.glCompressedTexImage3D(GL_TEXTURE_3D, lvl, ifmt, mw, mh, md, 0,
+                                              static_cast<GLsizei>(consumed), scratch_dxt.data());
+                } else if (gl.glTexImage3D) {
+                    size_t slice_px = static_cast<size_t>(mw) * mh;
+                    g_scratch_rgba.resize(slice_px * md);
+                    for (uint32_t z = 0; z < md; ++z) {
+                        xb_decode_dxt_to_bgra(scratch_dxt.data() + z * slice_bytes, mw, mh, f, slice_rgba);
+                        std::memcpy(g_scratch_rgba.data() + z * slice_px, slice_rgba.data(), slice_px * 4u);
+                    }
+                    gl.glTexImage3D(GL_TEXTURE_3D, lvl, GL_RGBA8, mw, mh, md, 0,
+                                    GL_BGRA, GL_UNSIGNED_BYTE, g_scratch_rgba.data());
+                }
+            } else if (gl.glTexImage3D) {
+                xb_decode_volume_mip_to_bgra(src_base + src_off, mw, mh, md, f, pal, g_scratch_rgba, consumed);
+                gl.glTexImage3D(GL_TEXTURE_3D, lvl, GL_RGBA8, mw, mh, md, 0,
+                                GL_BGRA, GL_UNSIGNED_BYTE, g_scratch_rgba.data());
+            }
+            src_off += consumed;
+            mw = std::max<uint32_t>(1, mw >> 1);
+            mh = std::max<uint32_t>(1, mh >> 1);
+            md = std::max<uint32_t>(1, md >> 1);
+        }
+        glTexParameteri(GL_TEXTURE_3D, GL_TEXTURE_MAX_LEVEL, static_cast<GLint>(mips - 1));
+        if (mips == 1 && !is_dxt) gl.glGenerateMipmap(GL_TEXTURE_3D);
+        glBindTexture(GL_TEXTURE_3D, 0);
+        t->dirty = false;
+        return;
+    }
+
+    t->gl_is_volume = false;
     t->gl_is_cube = t->is_cube;
     GLenum bind_tgt = t->is_cube ? GL_TEXTURE_CUBE_MAP : GL_TEXTURE_2D;
     glBindTexture(bind_tgt, t->gl_tex);
     glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
 
-    auto& gl = whacked_gl();
-    const uint32_t* pal = (palette_va && mem_ptr(palette_va)) ? reinterpret_cast<const uint32_t*>(mem_ptr(palette_va)) : nullptr;
     size_t src_off = 0;
 
     for (uint32_t face = 0; face < faces; ++face) {
@@ -805,7 +874,10 @@ void gl_draw(const DrawStateSnapshot& st) {
 
     for (int s = 0; s < 4; ++s) {
         gl.glActiveTexture(GL_TEXTURE0 + s);
-        bool expect_cube = (st.ps->tex_is_cube_mask & (1 << s)) != 0;
+        bool expect_vol = (st.ps->tex_is_volume_mask & (1 << s)) != 0;
+        bool expect_cube = !expect_vol && (st.ps->tex_is_cube_mask & (1 << s)) != 0;
+        GLenum expect_tgt = expect_vol ? GL_TEXTURE_3D : (expect_cube ? GL_TEXTURE_CUBE_MAP : GL_TEXTURE_2D);
+        GLuint fallback = expect_vol ? g_white_tex_3d : (expect_cube ? 0u : g_white_tex);
         if (st.tex[s]) {
             if (st.tex[s]->dirty && !st.tex[s]->is_render_target) {
                 gl_upload_texture(st.tex[s], st.current_palette_va);
@@ -813,16 +885,23 @@ void gl_draw(const DrawStateSnapshot& st) {
                 if (st.tex[s]->is_render_target) ensure_gl_rt(st.tex[s]);
                 else gl_upload_texture(st.tex[s], st.current_palette_va);
             }
-            GLenum tgt = st.tex[s]->gl_is_cube ? GL_TEXTURE_CUBE_MAP : GL_TEXTURE_2D;
-            glBindTexture(tgt, st.tex[s]->gl_tex ? st.tex[s]->gl_tex : g_white_tex);
+            bool type_match = (st.tex[s]->gl_is_volume == expect_vol) && (st.tex[s]->gl_is_cube == expect_cube);
+            glBindTexture(expect_tgt, (st.tex[s]->gl_tex && type_match) ? st.tex[s]->gl_tex : fallback);
         } else {
-            glBindTexture(expect_cube ? GL_TEXTURE_CUBE_MAP : GL_TEXTURE_2D, expect_cube ? 0u : g_white_tex);
+            glBindTexture(expect_tgt, fallback);
         }
-        gl.glBindSampler(s, get_sampler(st.addr_u[s], st.addr_v[s], st.min_filter[s], st.mag_filter[s], gfx_upscale_texture(st, s)));
+        gl.glBindSampler(s, get_sampler(st.addr_u[s], st.addr_v[s], st.addr_w[s], st.min_filter[s], st.mag_filter[s], gfx_upscale_texture(st, s)));
     }
 
     GfxTransformParams tp = gfx_compute_transform_params(st, static_cast<float>(rt_w), static_cast<float>(rt_h),
                                                        g_cfg.widescreen, g_cfg.unstretched_hud);
+    if (!st.custom_rt) {
+        if (!(st.vs && st.vs->is_screenspace) || tp.scale_x >= 0.999f) {
+            g_frame_has_fullwidth_draw = true;
+        } else {
+            g_frame_max_ss_scale_x = std::max(g_frame_max_ss_scale_x, tp.scale_x);
+        }
+    }
     float y_flip = to_rt ? -1.0f : 1.0f;
 
     gl.glUseProgram(prog);
@@ -831,9 +910,13 @@ void gl_draw(const DrawStateSnapshot& st) {
         gl.glBufferSubData(GL_UNIFORM_BUFFER, 0, 192 * 16, st.vs_consts);
         gl.glBindBufferBase(GL_UNIFORM_BUFFER, 0, g_ubo_vs_nv2a);
 
-        float sc[8] = {tp.ss_w, tp.ss_h, tp.scale_x, st.vs->is_screenspace ? 1.0f : 0.0f, y_flip, 0, 0, 0};
+        float sc[12] = {
+            tp.ss_w, tp.ss_h, tp.scale_x, st.vs->is_screenspace ? 1.0f : 0.0f,
+            y_flip, st.fog_enable ? 1.0f : 0.0f, static_cast<float>(st.fog_mode), 0.0f,
+            st.fog_start, st.fog_end, st.fog_density, 0.0f
+        };
         gl.glBindBuffer(GL_UNIFORM_BUFFER, g_ubo_vs_scr);
-        gl.glBufferSubData(GL_UNIFORM_BUFFER, 0, 32, sc);
+        gl.glBufferSubData(GL_UNIFORM_BUFFER, 0, sizeof(sc), sc);
         gl.glBindBufferBase(GL_UNIFORM_BUFFER, 1, g_ubo_vs_scr);
     } else {
         float d[160]{};
@@ -1104,16 +1187,27 @@ void gl_present() {
 
     int drawable_w = 0, drawable_h = 0;
     SDL_GL_GetDrawableSize(g_sdl_win, &drawable_w, &drawable_h);
-    if (ui_is_launcher_active()) {
+    bool launcher_active = ui_is_launcher_active();
+    if (!launcher_active && (g_draw_calls > 0 || g_clear_calls > 0)) {
+        gl.glBindFramebuffer(GL_READ_FRAMEBUFFER, g_msaa_fbo);
+        gl.glBindFramebuffer(GL_DRAW_FRAMEBUFFER, g_resolve_fbo);
+        gl.glBlitFramebuffer(0, 0, g_cfg.width, g_cfg.height, 0, 0, g_cfg.width, g_cfg.height, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+        g_has_resolved_frame = true;
+    }
+    if (g_draw_calls > 0) {
+        g_last_present_crop_sx = (g_cfg.unstretched_hud && !g_frame_has_fullwidth_draw &&
+                                  g_frame_max_ss_scale_x > 0.01f && g_frame_max_ss_scale_x < 0.999f)
+                                 ? g_frame_max_ss_scale_x : 1.0f;
+    }
+    if (!g_cfg.unstretched_hud) {
+        g_last_present_crop_sx = 1.0f;
+    }
+    if (launcher_active || !g_has_resolved_frame) {
         gl.glBindFramebuffer(GL_FRAMEBUFFER, 0);
         glViewport(0, 0, drawable_w, drawable_h);
         glClearColor(0.05f, 0.06f, 0.09f, 1.0f);
         glClear(GL_COLOR_BUFFER_BIT);
-    } else if (g_draw_calls > 0 || g_clear_calls > 0) {
-        gl.glBindFramebuffer(GL_READ_FRAMEBUFFER, g_msaa_fbo);
-        gl.glBindFramebuffer(GL_DRAW_FRAMEBUFFER, g_resolve_fbo);
-        gl.glBlitFramebuffer(0, 0, g_cfg.width, g_cfg.height, 0, 0, g_cfg.width, g_cfg.height, GL_COLOR_BUFFER_BIT, GL_NEAREST);
-
+    } else {
         gl.glBindFramebuffer(GL_FRAMEBUFFER, 0);
         glViewport(0, 0, drawable_w, drawable_h);
         glDisable(GL_DEPTH_TEST);
@@ -1121,9 +1215,20 @@ void gl_present() {
         glDisable(GL_CULL_FACE);
         glDisable(GL_BLEND);
 
+        float crop_sx = g_last_present_crop_sx;
+        float u0 = 0.0f, u1 = 1.0f;
+        float x0 = -1.0f, x1 = 1.0f;
+        if (crop_sx < 0.999f) {
+            glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
+            glClear(GL_COLOR_BUFFER_BIT);
+            x0 = -crop_sx;
+            x1 =  crop_sx;
+            u0 = 0.5f - 0.5f * crop_sx;
+            u1 = 0.5f + 0.5f * crop_sx;
+        }
         struct QV { float x, y, u, v; uint32_t col; } fsq[6] = {
-            {-1,  1, 0, 1, 0xFFFFFFFFu}, { 1,  1, 1, 1, 0xFFFFFFFFu}, {-1, -1, 0, 0, 0xFFFFFFFFu},
-            { 1,  1, 1, 1, 0xFFFFFFFFu}, { 1, -1, 1, 0, 0xFFFFFFFFu}, {-1, -1, 0, 0, 0xFFFFFFFFu}
+            {x0,  1, u0, 1, 0xFFFFFFFFu}, {x1,  1, u1, 1, 0xFFFFFFFFu}, {x0, -1, u0, 0, 0xFFFFFFFFu},
+            {x1,  1, u1, 1, 0xFFFFFFFFu}, {x1, -1, u1, 0, 0xFFFFFFFFu}, {x0, -1, u0, 0, 0xFFFFFFFFu}
         };
         gl.glBindVertexArray(g_quad_vao);
         gl.glBindBuffer(GL_ARRAY_BUFFER, g_quad_vbo);
@@ -1156,6 +1261,8 @@ void gl_present() {
     g_clear_calls = 0;
     g_draw_skipped_shader = 0;
     g_draw_skipped_vert = 0;
+    g_frame_has_fullwidth_draw = false;
+    g_frame_max_ss_scale_x = 0.0f;
 
     gfx_pace_frame(g_cfg.fps_cap);
 }

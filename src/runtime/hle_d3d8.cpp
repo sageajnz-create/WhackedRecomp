@@ -2,6 +2,7 @@
 #include "launcher_ui.h"
 #include "gfx_backend.h"
 #include "nv2a_shaders.h"
+#include "tex_decode.h"
 #include "rl_achievements.h"
 #include <algorithm>
 #include <atomic>
@@ -53,24 +54,24 @@ enum XbRenderState : uint32_t {
     XBRS_WIREFRAMEOFFSETENABLE    = 80, // 0x50 -> 0x0334
     XBRS_SOLIDOFFSETENABLE        = 81, // 0x51 -> 0x0338
     XBRS_SPECULARENABLE     = 82,  // 0x1D78
+    XBRS_FOGENABLE          = 92,  // 0x5C (0x252D30)
+    XBRS_FOGTABLEMODE       = 93,  // 0x5D (0x252D34)
+    XBRS_FOGSTART           = 94,  // 0x5E (0x252D38)
+    XBRS_FOGEND             = 95,  // 0x5F (0x252D3C)
+    XBRS_FOGDENSITY         = 96,  // 0x60 (0x252D40)
+    XBRS_TEXTUREFACTOR      = 104, // 0x68 (0x252D60)
     XBRS_LIGHTING           = 136, // 0x88
     XBRS_STENCILENABLE      = 137, // 0x89
-    XBRS_TEXTUREFACTOR      = 138, // 0x8A
+    XBRS_FOGCOLOR           = 138, // 0x8A (0x252DE8, NV097 0x02A8)
     XBRS_FILLMODE           = 139, // 0x8B -> 0x038C (front polygon mode)
     XBRS_BACKFILLMODE       = 140, // 0x8C -> 0x0390 (back polygon mode)
     XBRS_TWOSIDEDLIGHTING   = 141, // 0x8D
     XBRS_NORMALIZENORMALS   = 142, // 0x8E -> 0x03A4
     XBRS_ZENABLE            = 143, // 0x8F
-    XBRS_FOGENABLE          = 144, // 0x90
-    XBRS_FOGTABLEMODE       = 145, // 0x91
     XBRS_FRONTFACE          = 146, // 0x92 -> 0x03A0
     XBRS_CULLMODE           = 147, // 0x93 -> 0x0308 + 0x039C
     XBRS_SPECULARENABLE_RS  = 151, // 0x97
-    XBRS_FOGCOLOR           = 156, // 0x9C
-    XBRS_FOGDENSITY         = 157, // 0x9D
     XBRS_YUVENABLE          = 159, // 0x9F
-    XBRS_FOGSTART           = 160, // 0xA0
-    XBRS_FOGEND             = 161, // 0xA1
     XBRS_STENCILFAIL        = 166, // explicit NV097 0x0370 slot (distinct from 0x8B..0xA5)
 };
 
@@ -230,17 +231,11 @@ uint32_t g_vis_counter = 1;
 // Helpers
 uint32_t bits_per_pixel_xb(uint32_t fmt) {
     switch (fmt) {
-        case 0x06: case 0x1E: case 0x07: case 0x12: case 0x13:
-        case 0x2A: case 0x2E: // A8R8G8B8, LIN_A8R8G8B8, X8R8G8B8, D24S8
-            return 32;
-        case 0x02: case 0x03: case 0x04: case 0x05: case 0x10:
-        case 0x11: case 0x15: case 0x16: case 0x1A: case 0x2C: case 0x32:
-            return 16;
-        case 0x00: case 0x0B: case 0x19: case 0x1B: // L8, P8, A8
-            return 8;
         case 0x0C: return 4; // DXT1
         case 0x0E: case 0x0F: return 8; // DXT3, DXT5
-        default: return 32;
+        case 0x2A: case 0x2E: return 32; // D24S8
+        case 0x15: case 0x2C: case 0x32: return 16; // depth/stencil 16-bit
+        default: return xb_tex_bpp(fmt) * 8u;
     }
 }
 
@@ -307,6 +302,13 @@ void init_render_state_defaults() {
     wr32(kGuestRSBaseVA + XBRS_STENCILMASK * 4u, 0xFFFFFFFFu);
     wr32(kGuestRSBaseVA + XBRS_STENCILWRITEMASK * 4u, 0xFFFFFFFFu);
     wr32(kGuestRSBaseVA + XBRS_LIGHTING * 4u, 1u);
+    wr32(kGuestRSBaseVA + XBRS_TEXTUREFACTOR * 4u, 0xFFFFFFFFu);
+    wr32(kGuestRSBaseVA + XBRS_FOGENABLE * 4u, 0u);
+    wr32(kGuestRSBaseVA + XBRS_FOGTABLEMODE * 4u, 3u); // D3DFOG_LINEAR
+    wr32(kGuestRSBaseVA + XBRS_FOGSTART * 4u, 0u);
+    wr32(kGuestRSBaseVA + XBRS_FOGEND * 4u, 0x3F800000u);    // 1.0f
+    wr32(kGuestRSBaseVA + XBRS_FOGDENSITY * 4u, 0x3F800000u); // 1.0f
+    wr32(kGuestRSBaseVA + XBRS_FOGCOLOR * 4u, 0u);
 
     for (uint32_t s = 0; s < 4; ++s) {
         uint32_t base = kGuestTSSBaseVA + s * 0x80u;
@@ -459,7 +461,7 @@ void apply_nv097_method(uint32_t method, uint32_t val) {
             break;
         case 0x030Cu: wr32(kGuestRSBaseVA + XBRS_ZENABLE * 4u, val); break;
         case 0x0328u: wr32(kGuestRSBaseVA + XBRS_STENCILENABLE * 4u, val); break;
-        case 0x032Cu: wr32(kGuestRSBaseVA + XBRS_FOGENABLE * 4u, val); break;
+        case 0x032Cu: break; // unrelated to real D3DRS_FOGENABLE (0x5C / 0x252D30)
         case 0x0330u: wr32(kGuestRSBaseVA + XBRS_POINTOFFSETENABLE * 4u, val); break;
         case 0x0334u: wr32(kGuestRSBaseVA + XBRS_WIREFRAMEOFFSETENABLE * 4u, val); break;
         case 0x0338u: wr32(kGuestRSBaseVA + XBRS_SOLIDOFFSETENABLE * 4u, val); break;
@@ -491,9 +493,9 @@ void apply_nv097_method(uint32_t method, uint32_t val) {
         }
         case 0x03A0u: wr32(kGuestRSBaseVA + XBRS_FRONTFACE * 4u, val); break;
         case 0x03A4u: wr32(kGuestRSBaseVA + XBRS_NORMALIZENORMALS * 4u, val); break;
-        case 0x02A8u: wr32(kGuestRSBaseVA + XBRS_TEXTUREFACTOR * 4u, val); break;
+        case 0x02A8u: wr32(kGuestRSBaseVA + XBRS_FOGCOLOR * 4u, val); break; // NV097_SET_FOG_COLOR
         case 0x1D78u: wr32(kGuestRSBaseVA + XBRS_SPECULARENABLE * 4u, val); break;
-        case 0x1E6Cu: wr32(kGuestRSBaseVA + XBRS_FOGCOLOR * 4u, val); break;
+        case 0x1E6Cu: break; // unrelated to real D3DRS_FOGCOLOR (0x8A / 0x252DE8)
         default: break;
     }
 }
@@ -612,7 +614,12 @@ void sync_and_draw(uint32_t prim_type, uint32_t vertex_count, uint32_t index_cou
     st.lighting_en = rd32(kGuestRSBaseVA + XBRS_LIGHTING * 4u) != 0;
     st.specular_en = (rd32(kGuestRSBaseVA + XBRS_SPECULARENABLE * 4u) != 0) ||
                      (rd32(kGuestRSBaseVA + XBRS_SPECULARENABLE_RS * 4u) != 0);
-    unpack_argb_to_f4(rd32(kGuestRSBaseVA + XBRS_TEXTUREFACTOR * 4u), st.tex_factor);
+    uint32_t tf_raw = rd32(kGuestRSBaseVA + XBRS_TEXTUREFACTOR * 4u);
+    if (tf_raw != 0u) {
+        unpack_argb_to_f4(tf_raw, st.tex_factor);
+    } else {
+        st.tex_factor[0] = st.tex_factor[1] = st.tex_factor[2] = st.tex_factor[3] = 1.0f;
+    }
     std::memcpy(st.mat_diffuse, g_mat_diffuse, 16);
     std::memcpy(st.mat_ambient, g_mat_ambient, 16);
     std::memcpy(st.mat_specular, g_mat_specular, 16);
@@ -642,11 +649,11 @@ void sync_and_draw(uint32_t prim_type, uint32_t vertex_count, uint32_t index_cou
     // Fog
     st.fog_enable = rd32(kGuestRSBaseVA + XBRS_FOGENABLE * 4u) != 0;
     uint32_t fmode = rd32(kGuestRSBaseVA + XBRS_FOGTABLEMODE * 4u);
-    st.fog_mode = (fmode >= 1u && fmode <= 3u) ? fmode : 3u;
+    st.fog_mode = (fmode <= 3u) ? fmode : 3u;
     st.fog_start = rdf32(kGuestRSBaseVA + XBRS_FOGSTART * 4u);
     st.fog_end = rdf32(kGuestRSBaseVA + XBRS_FOGEND * 4u);
     st.fog_density = rdf32(kGuestRSBaseVA + XBRS_FOGDENSITY * 4u);
-    if (st.fog_end <= st.fog_start) { st.fog_start = 0.0f; st.fog_end = 100.0f; }
+    if (std::fabs(st.fog_end - st.fog_start) < 1e-4f) { st.fog_start = 0.0f; st.fog_end = 100.0f; }
     unpack_argb_to_f4(rd32(kGuestRSBaseVA + XBRS_FOGCOLOR * 4u), st.fog_color);
 
     st.vs_consts = g_vs_consts;
@@ -658,10 +665,12 @@ void sync_and_draw(uint32_t prim_type, uint32_t vertex_count, uint32_t index_cou
 
     uint8_t tex_mask = 0;
     uint8_t cube_mask = 0;
+    uint8_t vol_mask = 0;
     for (uint32_t s = 0; s < 4; ++s) {
         uint32_t tbase = kGuestTSSBaseVA + s * 0x80u;
         st.addr_u[s] = normalize_tex_addr(rd32(tbase + XBTSS_ADDRESSU * 4u));
         st.addr_v[s] = normalize_tex_addr(rd32(tbase + XBTSS_ADDRESSV * 4u));
+        st.addr_w[s] = normalize_tex_addr(rd32(tbase + XBTSS_ADDRESSW * 4u));
         st.min_filter[s] = rd32(tbase + XBTSS_MINFILTER * 4u);
         st.mag_filter[s] = rd32(tbase + XBTSS_MAGFILTER * 4u);
 
@@ -710,7 +719,8 @@ void sync_and_draw(uint32_t prim_type, uint32_t vertex_count, uint32_t index_cou
                 }
                 st.tex[s] = it->second.gpu;
                 tex_mask |= static_cast<uint8_t>(1u << s);
-                if (it->second.gpu->is_cube) cube_mask |= static_cast<uint8_t>(1u << s);
+                if (it->second.gpu->is_volume) vol_mask |= static_cast<uint8_t>(1u << s);
+                else if (it->second.gpu->is_cube) cube_mask |= static_cast<uint8_t>(1u << s);
             }
         }
     }
@@ -732,7 +742,11 @@ void sync_and_draw(uint32_t prim_type, uint32_t vertex_count, uint32_t index_cou
                 pit->second.compiled = nv2a_get_xpu_ps(pit->second.psdef);
                 pit->second.compiled_done = true;
             }
-            st.ps = pit->second.compiled;
+            if (vol_mask == 0 && cube_mask == 0) {
+                st.ps = pit->second.compiled;
+            } else {
+                st.ps = nv2a_get_xpu_ps(pit->second.psdef, vol_mask, cube_mask);
+            }
             st.is_programmable_ps = (st.ps != nullptr);
         }
     }
@@ -740,6 +754,7 @@ void sync_and_draw(uint32_t prim_type, uint32_t vertex_count, uint32_t index_cou
         Nv2aFFPSKey ff{};
         ff.tex_bound_mask = tex_mask;
         ff.tex_is_cube_mask = cube_mask;
+        ff.tex_is_volume_mask = vol_mask;
         ff.alpha_test_enable = st.alpha_test ? 1 : 0;
         ff.alpha_func = static_cast<uint8_t>(st.alpha_func);
         ff.fog_enable = st.fog_enable ? 1 : 0;
@@ -1071,11 +1086,13 @@ void hle_D3D_CreateTexture2(CpuContext& ctx) {
     gpu->guest_va = tex_va;
     gpu->width = w;
     gpu->height = h;
+    gpu->depth = (rtype == 4u) ? d : 1u;
     gpu->levels = levels;
     gpu->xb_format = fmt;
     gpu->pitch = pitch;
     gpu->data_va = data_va;
     gpu->is_cube = (rtype == 5u);
+    gpu->is_volume = (rtype == 4u);
     gpu->is_render_target = (usage & 1u) != 0;
     gpu->dirty = true;
 
@@ -1086,7 +1103,7 @@ void hle_D3D_CreateTexture2(CpuContext& ctx) {
     gt.data_bytes = data_bytes;
     uint32_t off = 0;
     for (uint32_t f = 0; f < faces; ++f) {
-        mw = w; mh = h;
+        mw = w; mh = h; md = (rtype == 4u) ? d : 1u;
         for (uint32_t l = 0; l < levels; ++l) {
             uint32_t lp = calc_pitch_xb(mw, fmt);
             uint32_t s_va = xbox_guest_alloc(0x20u, 16u, true);
@@ -1096,17 +1113,16 @@ void hle_D3D_CreateTexture2(CpuContext& ctx) {
             if (is_compressed_xb(fmt)) {
                 uint32_t bw = std::max(1u, (mw + 3u) / 4u);
                 uint32_t bh = std::max(1u, (mh + 3u) / 4u);
-                off += bw * bh * (fmt == 0x0Cu ? 8u : 16u);
+                off += bw * bh * (fmt == 0x0Cu ? 8u : 16u) * md;
             } else {
-                bool is_lin = (fmt == 0x12u || fmt == 0x1Eu || fmt == 0x1Fu || fmt == 0x10u ||
-                               fmt == 0x11u || fmt == 0x16u || fmt == 0x17u || fmt == 0x1Du ||
-                               fmt == 0x19u || fmt == 0x1Au);
+                bool is_lin = xb_is_linear_format(fmt);
                 uint32_t bpp_bytes = std::max(1u, bits_per_pixel_xb(fmt) / 8u);
                 uint32_t row_p = (is_lin && l == 0) ? lp : (mw * bpp_bytes);
-                off += mh * row_p;
+                off += mh * row_p * md;
             }
             if (mw > 1) mw >>= 1;
             if (mh > 1) mh >>= 1;
+            if (md > 1) md >>= 1;
         }
         off = (off + 63u) & ~63u;
     }
@@ -1912,11 +1928,34 @@ static void extract_rgba_from_xb(const uint8_t* p, uint32_t fmt, uint8_t& r, uin
     if (fmt == 0x06u || fmt == 0x12u || fmt == 0x07u || fmt == 0x1Eu) { // ARGB / XRGB
         b = p[0]; g = p[1]; r = p[2]; a = (fmt == 0x07u || fmt == 0x1Eu) ? 255 : p[3];
     } else if (fmt == 0x05u || fmt == 0x11u) { // R5G6B5
-        uint16_t v = p[0] | (uint16_t(p[1]) << 8);
+        uint16_t v = static_cast<uint16_t>(p[0] | (uint16_t(p[1]) << 8));
         r = static_cast<uint8_t>(((v >> 11) & 31) * 255 / 31);
         g = static_cast<uint8_t>(((v >> 5) & 63) * 255 / 63);
         b = static_cast<uint8_t>((v & 31) * 255 / 31);
         a = 255;
+    } else if (fmt == 0x04u || fmt == 0x1Du) { // A4R4G4B4
+        uint16_t v = static_cast<uint16_t>(p[0] | (uint16_t(p[1]) << 8));
+        a = static_cast<uint8_t>(((v >> 12) & 15) * 17);
+        r = static_cast<uint8_t>(((v >> 8) & 15) * 17);
+        g = static_cast<uint8_t>(((v >> 4) & 15) * 17);
+        b = static_cast<uint8_t>((v & 15) * 17);
+    } else if (fmt == 0x02u || fmt == 0x03u || fmt == 0x10u || fmt == 0x1Cu) { // A1R5G5B5 / X1R5G5B5
+        uint16_t v = static_cast<uint16_t>(p[0] | (uint16_t(p[1]) << 8));
+        a = (fmt == 0x03u || fmt == 0x1Cu) ? 255 : ((v & 0x8000u) ? 255 : 0);
+        r = static_cast<uint8_t>(((v >> 10) & 31) * 255 / 31);
+        g = static_cast<uint8_t>(((v >> 5) & 31) * 255 / 31);
+        b = static_cast<uint8_t>((v & 31) * 255 / 31);
+    } else if (fmt == 0x1Au || fmt == 0x20u) { // A8L8
+        r = g = b = p[0];
+        a = p[1];
+    } else if (fmt == 0x19u || fmt == 0x1Fu) { // A8
+        r = g = b = 255;
+        a = p[0];
+    } else if (fmt == 0x00u || fmt == 0x13u) { // L8
+        r = g = b = p[0];
+        a = 255;
+    } else if (fmt == 0x01u || fmt == 0x1Bu) { // AL8
+        r = g = b = a = p[0];
     } else {
         b = p[0]; g = p[1]; r = p[2]; a = p[3];
     }
@@ -1964,13 +2003,15 @@ void hle_XGCompressRect(CpuContext& ctx) {
                     }
                     uint8_t* blk = dst + by * dp + bx * blk_sz;
                     if (dst_fmt != 0x0Cu) {
-                        // Explicit alpha (DXT3) or interpolated (DXT5 fallback)
-                        for (int i = 0; i < 8; ++i) {
-                            blk[i] = static_cast<uint8_t>(((px[i * 2][3] >> 4) & 0xF) | ((px[i * 2 + 1][3] >> 4) << 4));
-                        }
                         if (dst_fmt == 0x0Fu) {
-                            blk[0] = 255; blk[1] = 255;
-                            std::memset(blk + 2, 0, 6);
+                            uint8_t alphas[16];
+                            for (int i = 0; i < 16; ++i) alphas[i] = px[i][3];
+                            xb_encode_dxt5_alpha_block(alphas, blk);
+                        } else {
+                            // Explicit 4-bit alpha (DXT3)
+                            for (int i = 0; i < 8; ++i) {
+                                blk[i] = static_cast<uint8_t>(((px[i * 2][3] >> 4) & 0xF) | ((px[i * 2 + 1][3] >> 4) << 4));
+                            }
                         }
                         blk += 8;
                     }
