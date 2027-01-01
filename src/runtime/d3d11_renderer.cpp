@@ -9,6 +9,7 @@
 #include <filesystem>
 #include "hle_common.h"
 #include "tex_decode.h"
+#include "perf_stats.h"
 #include "launcher_ui.h"
 #include <SDL.h>
 #include <SDL_syswm.h>
@@ -660,10 +661,11 @@ bool d3d11_init(void* sdl_win, const RendererSettings& settings) {
         factory->Release();
     }
     SDL_DisplayMode mode{};
-    SDL_GetCurrentDisplayMode(SDL_GetWindowDisplayIndex(g_sdl_win), &mode);
-    hle_log_note("[GFX] D3D11 driver: %s, %s, display %d Hz", settings.backend == GfxBackendKind::Vulkan ? "Vulkan (DXVK)" : (use_warp ? "WARP (software)" : "hardware"),
+    int disp_idx = SDL_GetWindowDisplayIndex(g_sdl_win);
+    SDL_GetCurrentDisplayMode(disp_idx, &mode);
+    hle_log_note("[GFX] D3D11 driver: %s, %s, display %d (%d Hz)", settings.backend == GfxBackendKind::Vulkan ? "Vulkan (DXVK)" : (use_warp ? "WARP (software)" : "hardware"),
                  sd.SwapEffect == DXGI_SWAP_EFFECT_FLIP_DISCARD ? "flip discard" : "legacy discard",
-                 mode.refresh_rate);
+                 disp_idx, mode.refresh_rate);
     if (SUCCEEDED(g_dev->QueryInterface(IID_PPV_ARGS(&dxgi_device)))) {
         if (SUCCEEDED(dxgi_device->GetAdapter(&adapter))) {
             if (SUCCEEDED(adapter->GetDesc(&adapter_desc))) {
@@ -803,6 +805,7 @@ void d3d11_clear(uint32_t flags, uint32_t color_argb, float z, uint32_t stencil,
 void d3d11_upload_texture(GpuTextureObj* t, uint32_t palette_va) {
     if (!g_dev || !g_ctx || !t || !t->width || !t->height) return;
     if (!t->data_va || !mem_ptr(t->data_va)) return;
+    PerfTexUploadScope perf_tex_scope;
     const uint8_t* src_base = static_cast<const uint8_t*>(mem_ptr(t->data_va));
 
     uint32_t f = t->xb_format;
@@ -1247,6 +1250,7 @@ void d3d11_blit_rgba_rect(const void* bgra, int src_w, int src_h, int dst_x, int
 void d3d11_present() {
     if (!g_sc || !g_ctx) return;
     g_dx_owner_tid = std::this_thread::get_id();
+    perf_frame_present_begin();
     drain_retired_dx_resources();
     apply_pending_dx_resize();
 
@@ -1348,6 +1352,7 @@ void d3d11_present() {
     g_frame_max_ss_scale_x = 0.0f;
 
     gfx_pace_frame(g_cfg.fps_cap);
+    perf_frame_present_end(g_cfg.fps_cap, !launcher_active);
 }
 
 void d3d11_request_screenshot(const std::string& filename) {

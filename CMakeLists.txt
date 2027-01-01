@@ -122,6 +122,7 @@ set(RUNTIME_SOURCES
     src/runtime/nv2a_shaders.cpp
     src/runtime/gfx_dispatch.cpp
     src/runtime/gfx_opengl.cpp
+    src/runtime/perf_stats.cpp
     src/runtime/launcher_ui.cpp
 )
 if(WIN32)

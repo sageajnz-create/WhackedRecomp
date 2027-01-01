@@ -6,8 +6,10 @@
 #endif
 #include "nv2a_shaders.h"
 #include "gl_loader.h"
+#include "perf_stats.h"
 #include "xbox_mem.h"
 #include <algorithm>
+#include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
@@ -121,11 +123,18 @@ void save_cached_dxbc(const char* prefix, uint64_t key, const void* data, size_t
 
 bool compile_hlsl(const std::string& src, const char* entry, const char* target,
                   const char* cache_prefix, uint64_t key, std::vector<uint8_t>& out_bytecode) {
-    if (load_cached_dxbc(cache_prefix, key, out_bytecode)) return true;
+    auto t0 = std::chrono::steady_clock::now();
+    if (load_cached_dxbc(cache_prefix, key, out_bytecode)) {
+        double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        perf_add_shader_compile(ms, true);
+        return true;
+    }
     ID3DBlob* blob = nullptr;
     ID3DBlob* err = nullptr;
     HRESULT hr = D3DCompile(src.data(), src.size(), nullptr, nullptr, nullptr,
                             entry, target, D3DCOMPILE_OPTIMIZATION_LEVEL0, 0, &blob, &err);
+    double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    perf_add_shader_compile(ms, false);
     if (FAILED(hr) || !blob) {
         std::fprintf(stderr, "[SHADER ERR %s/%s]: %s\n--- SOURCE ---\n%s\n",
                      entry, target, err ? static_cast<const char*>(err->GetBufferPointer()) : "unknown",
@@ -172,11 +181,14 @@ ID3D11InputLayout* build_dx_input_layout(const Nv2aVertexDecl& decl, const void*
 uint32_t compile_gl_shader(GLenum stage, const std::string& src) {
     auto& gl = whacked_gl();
     if (!gl.glCreateShader) return 0;
+    auto t0 = std::chrono::steady_clock::now();
     GLuint sh = gl.glCreateShader(stage);
     const char* p = src.c_str();
     GLint len = static_cast<GLint>(src.size());
     gl.glShaderSource(sh, 1, &p, &len);
     gl.glCompileShader(sh);
+    double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    perf_add_shader_compile(ms, false);
     GLint ok = 0;
     gl.glGetShaderiv(sh, GL_COMPILE_STATUS, &ok);
     if (!ok) {

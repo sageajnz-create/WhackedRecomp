@@ -3,6 +3,7 @@
 #include "nv2a_shaders.h"
 #include "tex_decode.h"
 #include "gl_loader.h"
+#include "perf_stats.h"
 #include "launcher_ui.h"
 #include <SDL.h>
 #include <algorithm>
@@ -423,14 +424,20 @@ GLuint get_linked_program(const Nv2aCompiledVS* vs, const Nv2aCompiledPS* ps) {
 
     GLuint prog = gl.glCreateProgram();
     std::string bin_path = gl_prog_cache_path(k);
+    auto t0_prog = std::chrono::steady_clock::now();
     bool linked = load_gl_prog_binary(prog, bin_path);
-    if (!linked) {
+    if (linked) {
+        double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0_prog).count();
+        perf_add_shader_compile(ms, true);
+    } else {
         if (gl.has_prog_binary && gl.glProgramParameteri) {
             gl.glProgramParameteri(prog, GL_PROGRAM_BINARY_RETRIEVABLE_HINT, GL_TRUE);
         }
         gl.glAttachShader(prog, vs->gl_vs);
         gl.glAttachShader(prog, ps->gl_ps);
         gl.glLinkProgram(prog);
+        double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0_prog).count();
+        perf_add_shader_compile(ms, false);
         GLint ok = 0;
         gl.glGetProgramiv(prog, GL_LINK_STATUS, &ok);
         if (!ok) {
@@ -567,9 +574,15 @@ bool gl_init(void* sdl_win, const RendererSettings& settings) {
     std::printf("[GFX-GL] OpenGL Renderer: %s | Version: %s\n",
                 reinterpret_cast<const char*>(glGetString(GL_RENDERER)),
                 reinterpret_cast<const char*>(glGetString(GL_VERSION)));
-    hle_log_note("[GFX] OpenGL renderer: %s | %s",
-                 reinterpret_cast<const char*>(glGetString(GL_RENDERER)),
-                 reinterpret_cast<const char*>(glGetString(GL_VERSION)));
+    {
+        SDL_DisplayMode mode{};
+        int disp_idx = SDL_GetWindowDisplayIndex(g_sdl_win);
+        SDL_GetCurrentDisplayMode(disp_idx, &mode);
+        hle_log_note("[GFX] OpenGL renderer: %s | %s, display %d (%d Hz)",
+                     reinterpret_cast<const char*>(glGetString(GL_RENDERER)),
+                     reinterpret_cast<const char*>(glGetString(GL_VERSION)),
+                     disp_idx, mode.refresh_rate);
+    }
 
     if (settings.backend == GfxBackendKind::Vulkan) {
         const char* renderer = reinterpret_cast<const char*>(glGetString(GL_RENDERER));
@@ -694,6 +707,7 @@ void gl_upload_texture(GpuTextureObj* t, uint32_t palette_va) {
     if (!g_gl_ctx || !t || !t->width || !t->height) return;
     ensure_gl_current();
     if (!t->data_va || !mem_ptr(t->data_va)) return;
+    PerfTexUploadScope perf_tex_scope;
     const uint8_t* src_base = static_cast<const uint8_t*>(mem_ptr(t->data_va));
 
     uint32_t f = t->xb_format;
@@ -1165,6 +1179,7 @@ void gl_blit_rgba_rect(const void* bgra, int src_w, int src_h, int dst_x, int ds
 void gl_present() {
     if (!g_sdl_win || !g_gl_ctx) return;
     ensure_gl_current();
+    perf_frame_present_begin();
     drain_retired_gl_resources();
     int pw = g_pending_resize_w.exchange(0);
     int ph = g_pending_resize_h.exchange(0);
@@ -1265,6 +1280,7 @@ void gl_present() {
     g_frame_max_ss_scale_x = 0.0f;
 
     gfx_pace_frame(g_cfg.fps_cap);
+    perf_frame_present_end(g_cfg.fps_cap, !launcher_active);
 }
 
 void gl_request_screenshot(const std::string& filename) {

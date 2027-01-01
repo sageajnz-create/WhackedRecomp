@@ -23,6 +23,7 @@
 #include "runtime/app_config.h"
 #include "runtime/launcher_ui.h"
 #include "runtime/net_lobby.h"
+#include "runtime/perf_stats.h"
 #include "runtime/cpu_context.h"
 #include "runtime/xbox_mem.h"
 #include "rl_achievements.h"
@@ -93,6 +94,9 @@ void init_rotating_log(const std::string& userdata_root) {
 uint64_t g_max_frames = 0; // 0 = unlimited
 std::string g_shot_out_dir = "screenshots";
 std::unordered_set<uint64_t> g_shot_frames;
+std::vector<double> g_shot_times_sec;
+size_t g_shot_times_next = 0;
+std::chrono::steady_clock::time_point g_gameplay_t0{};
 std::string g_final_shot_path;
 std::string g_shot_launcher_path;
 uint64_t g_shot_overlay_frame = 0;
@@ -202,6 +206,7 @@ void print_help() {
         "  --renderer <api>           auto | d3d11 (Windows) | opengl | vulkan\n"
         "  --width <px> --height <px> Window resolution (e.g. 1280 720, 1920 1080)\n"
         "  --fullscreen <0|1>         Windowed or desktop fullscreen\n"
+        "  --display <idx>            Open window on monitor index (0 = primary, not saved)\n"
         "  --widescreen <0|1>         True 16:9 Hor+ widescreen (default: 1)\n"
         "  --hd720 <0|1>              Native 720p Xbox mode flag (default: 1)\n"
         "  --unstretched-hud <0|1>    Keep 2D HUD overlays 4:3 centered (default: 0)\n"
@@ -209,7 +214,10 @@ void print_help() {
         "  --af <0|1>                 16x anisotropic filtering (default: 1)\n"
         "  --bloom <0|1>              Post-FX bloom & sharpen pass (default: 1)\n"
         "  --vsync <0|1>              Vertical sync (default: 1)\n"
-        "  --fps-cap <N>              Frame rate limit (0 = uncapped, default: 60)\n\n"
+        "  --fps-cap <N>              Frame rate limit (0 = uncapped, default: 60)\n"
+        "  --perf-log <csv>           Write per-frame timing metrics to CSV\n"
+        "  --mute                     Mute audio for this session only (not saved)\n"
+        "  --volume <0..1>            Override master volume for this session only (not saved)\n\n"
         "Online Multiplayer (Virtual System Link):\n"
         "  --host <port>              Host a UDP tunnel room (generates WHK-... room code)\n"
         "  --join <code-or-ip:port>   Join a hosted room by WHK-... code or IP:Port\n",
@@ -331,6 +339,19 @@ void app_on_frame_presented(uint64_t frame_num) {
                       g_shot_out_dir.c_str(), static_cast<unsigned long long>(frame_num));
         gfx_request_screenshot(buf);
     }
+    if (g_shot_times_next < g_shot_times_sec.size()) {
+        auto now = std::chrono::steady_clock::now();
+        if (g_gameplay_t0 == std::chrono::steady_clock::time_point{}) g_gameplay_t0 = now;
+        double elapsed = std::chrono::duration<double>(now - g_gameplay_t0).count();
+        if (elapsed >= g_shot_times_sec[g_shot_times_next]) {
+            double target_s = g_shot_times_sec[g_shot_times_next];
+            char buf[256];
+            std::snprintf(buf, sizeof(buf), "%s/time_%06.2fs_f%05llu.png",
+                          g_shot_out_dir.c_str(), target_s, static_cast<unsigned long long>(frame_num));
+            gfx_request_screenshot(buf);
+            ++g_shot_times_next;
+        }
+    }
     if (g_shot_overlay_frame > 0 && !g_shot_overlay_path.empty()) {
         if (frame_num == g_shot_overlay_frame) {
             ui_set_overlay_open(true);
@@ -406,6 +427,9 @@ int app_main(int argc, char** argv) {
     bool cli_auto_script = false;
     bool cli_fullscreen_set = false;
     bool cli_gfx_override = false;
+    int cli_display_idx = -1;
+    bool cli_mute = false;
+    float cli_volume = -1.0f;
     int cli_host_port = 0;
     std::string cli_join_code;
 
@@ -424,6 +448,9 @@ int app_main(int argc, char** argv) {
         else if (a == "--vsync" && i + 1 < argc) { cfg.vsync = (std::atoi(argv[++i]) != 0); cli_gfx_override = true; }
         else if (a == "--fps-cap" && i + 1 < argc) { cfg.fps_cap = std::atoi(argv[++i]); cli_gfx_override = true; }
         else if (a == "--fullscreen" && i + 1 < argc) { cfg.fullscreen = (std::atoi(argv[++i]) != 0); cli_fullscreen_set = true; cli_gfx_override = true; }
+        else if (a == "--display" && i + 1 < argc) { cli_display_idx = std::atoi(argv[++i]); cli_gfx_override = true; }
+        else if (a == "--mute") { cli_mute = true; cli_gfx_override = true; }
+        else if (a == "--volume" && i + 1 < argc) { cli_volume = std::clamp(static_cast<float>(std::atof(argv[++i])), 0.0f, 1.0f); cli_gfx_override = true; }
         else if (a == "--renderer" && i + 1 < argc) { cfg.renderer = argv[++i]; cli_gfx_override = true; }
         else if (a == "--launcher") cli_force_launcher = true;
         else if (a == "--no-launcher") cli_no_launcher = true;
@@ -454,6 +481,19 @@ int app_main(int argc, char** argv) {
                 if (comma == std::string::npos) break;
                 pos = comma + 1;
             }
+        } else if (a == "--perf-log" && i + 1 < argc) {
+            perf_set_csv_path(argv[++i]);
+        } else if (a == "--shot-times" && i + 1 < argc) {
+            std::string list = argv[++i];
+            size_t pos = 0;
+            while (pos < list.size()) {
+                size_t comma = list.find(',', pos);
+                std::string tok = (comma == std::string::npos) ? list.substr(pos) : list.substr(pos, comma - pos);
+                if (!tok.empty()) g_shot_times_sec.push_back(std::atof(tok.c_str()));
+                if (comma == std::string::npos) break;
+                pos = comma + 1;
+            }
+            std::sort(g_shot_times_sec.begin(), g_shot_times_sec.end());
         } else if (a == "--trace") {
             g_hle_trace = true;
         } else if (!a.empty() && a[0] != '-' && cli_iso.empty()) {
@@ -542,9 +582,18 @@ int app_main(int argc, char** argv) {
         g_fullscreen_state = true;
     }
 
+    int num_displays = SDL_GetNumVideoDisplays();
+    int win_pos_x = SDL_WINDOWPOS_CENTERED;
+    int win_pos_y = SDL_WINDOWPOS_CENTERED;
+    if (cli_display_idx >= 0 && num_displays > 0) {
+        int clamped = std::clamp(cli_display_idx, 0, num_displays - 1);
+        win_pos_x = SDL_WINDOWPOS_CENTERED_DISPLAY(clamped);
+        win_pos_y = SDL_WINDOWPOS_CENTERED_DISPLAY(clamped);
+    }
+
     g_sdl_win = SDL_CreateWindow(
         "Whacked! [Recompiled x64] (F1 Overlay | F12 Screenshot | Alt+Enter Fullscreen)",
-        SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED,
+        win_pos_x, win_pos_y,
         std::max(640, cfg.width), std::max(480, cfg.height), win_flags);
     if (!g_sdl_win) {
         std::fprintf(stderr, "[FATAL] SDL_CreateWindow failed: %s\n", SDL_GetError());
@@ -554,6 +603,13 @@ int app_main(int argc, char** argv) {
 
     if (!cfg.fullscreen) fit_window_to_display(g_sdl_win, cfg.width, cfg.height);
     SDL_GetWindowSize(g_sdl_win, &cfg.width, &cfg.height);
+    {
+        int d_idx = SDL_GetWindowDisplayIndex(g_sdl_win);
+        SDL_DisplayMode dmode{};
+        if (SDL_GetCurrentDisplayMode(d_idx, &dmode) == 0) {
+            log_note("[GFX] Window on display %d/%d (%dx%d @ %d Hz)", d_idx, num_displays, dmode.w, dmode.h, dmode.refresh_rate);
+        }
+    }
 
     // RecompLauncher-compatible cache path ({data}/cache/shaders), migrating legacy shader_cache if present
     fs::path new_cache = fs::path(userdata_root) / "cache" / "shaders";
@@ -586,7 +642,9 @@ int app_main(int argc, char** argv) {
     }
 
     ui_set_userdata_root(userdata_root);
-    audio_set_mix_levels(cfg.master_volume, cfg.sfx_volume, cfg.music_volume, cfg.muted);
+    float run_master_vol = (cli_volume >= 0.0f) ? cli_volume : cfg.master_volume;
+    bool  run_muted      = cli_mute ? true : cfg.muted;
+    audio_set_mix_levels(run_master_vol, cfg.sfx_volume, cfg.music_volume, run_muted);
 
     if (cli_host_port > 0) {
         cfg.mp_mode = 1;
@@ -751,6 +809,12 @@ int app_main(int argc, char** argv) {
         app_config_save(userdata_root);
     }
     log_note("[BOOT] Shutting down");
+    {
+        std::string summary = perf_summary_line();
+        std::printf("%s\n", summary.c_str());
+        log_note("%s", summary.c_str());
+        perf_close_csv();
+    }
     hle_kernel_request_shutdown();
     hle_bink_shutdown();
     if (entry_thr.joinable()) entry_thr.join();

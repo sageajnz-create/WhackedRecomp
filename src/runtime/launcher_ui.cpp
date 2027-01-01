@@ -1,6 +1,7 @@
 #include "launcher_ui.h"
 #include "app_config.h"
 #include "gfx_backend.h"
+#include "perf_stats.h"
 #include "hle_common.h"
 #include "net_lobby.h"
 #include "xbox_mem.h"
@@ -1164,7 +1165,15 @@ void render_overlay_window() {
                                          ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoFocusOnAppearing |
                                          ImGuiWindowFlags_NoNav | ImGuiWindowFlags_NoInputs;
             if (ImGui::Begin("WhackedFpsHud", nullptr, hud_flags)) {
-                ImGui::Text("%.1f FPS | %s | [F1] Menu", gfx_get_fps(), gfx_settings().backend == GfxBackendKind::Vulkan ? "Vulkan" : (gfx_is_opengl() ? "OpenGL" : "D3D11"));
+                PerfSnapshot ps = perf_snapshot();
+                const char* api = gfx_settings().backend == GfxBackendKind::Vulkan ? "Vulkan" : (gfx_is_opengl() ? "OpenGL" : "D3D11");
+                if (ps.graph_count > 0) {
+                    ImGui::Text("%.1f FPS (%.2f ms) | 1%% low %.1f | %s | [F1] Menu",
+                                ps.avg_fps, ps.last_frame_ms, ps.low_1pct_fps, api);
+                    ImGui::PlotLines("##frametimes", ps.graph_ms, ps.graph_count, 0, nullptr, 0.0f, 50.0f, ImVec2(240.0f, 36.0f));
+                } else {
+                    ImGui::Text("%.1f FPS | %s | [F1] Menu", gfx_get_fps(), api);
+                }
             }
             ImGui::End();
         }
